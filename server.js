@@ -17,7 +17,7 @@ app.use(compression({ threshold: Number(process.env.COMPRESSION_THRESHOLD_BYTES 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_HTML_PATH = path.join(__dirname, 'public', 'ijro-nazorati.html');
-const APP_STAGE = '8.5.0-render-standalone';
+const APP_STAGE = '8.6.0-kpi';
 app.use(cors({
   origin: process.env.ALLOWED_ORIGIN || '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
@@ -38,6 +38,8 @@ function serveIjroApp(req, res) {
   return res.sendFile(APP_HTML_PATH);
 }
 app.get(['/', '/app', '/app/', '/ijro', '/ijro/'], serveIjroApp);
+app.get('/assets/all-finance-kpi.png', (_, res) => res.sendFile(path.join(__dirname, 'public','all-finance-kpi.png'), {maxAge:'1d'}));
+app.get('/assets/kpi-workspace-v86.css', (_, res) => res.sendFile(path.join(__dirname, 'public','kpi-workspace.css'), {maxAge:'1d'}));
 app.get('/favicon.ico', (_, res) => res.status(204).end());
 app.get('/modules/export-xlsx.mjs', (_, res) => res.type('text/javascript').sendFile(path.join(__dirname, 'public', 'modules', 'export-xlsx.mjs')));
 
@@ -104,7 +106,9 @@ function cleanEnvStatus(value) {
 const BOOTSTRAP_CACHE_SECONDS = Math.max(0, Number(process.env.BOOTSTRAP_CACHE_SECONDS || 20));
 const BOOTSTRAP_CACHE_MAX_BYTES = Math.max(1024 * 1024, Number(process.env.BOOTSTRAP_CACHE_MAX_BYTES || 25 * 1024 * 1024));
 let bootstrapCache = { time: 0, json: null, bytes: 0 };
+let bootstrapEpoch=0, bootstrapPending=null;
 function invalidateBootstrapCache() {
+  bootstrapEpoch++;
   bootstrapCache = { time: 0, json: null, bytes: 0 };
 }
 function bootstrapCacheAgeMs() { return Date.now() - Number(bootstrapCache.time || 0); }
@@ -439,6 +443,7 @@ function taskToClient(t, audioTaskIds = null) {
     createdBy: t.created_by || '',
     createdAt: t.created_at,
     completedAt: t.completed_at || '',
+    repeatMonthly: t.repeat_monthly === true,
     updatedAt: t.updated_at
   };
 }
@@ -491,6 +496,7 @@ function taskFromBody(body, forCreate = false) {
   if ('description' in body) payload.description = cleanText(body.description);
   if ('employeeNote' in body || 'employee_note' in body) payload.employee_note = cleanText(body.employeeNote || body.employee_note);
   if ('directorNote' in body || 'director_note' in body) payload.director_note = cleanText(body.directorNote || body.director_note);
+  if (typeof body.repeatMonthly === 'boolean') payload.repeat_monthly = body.repeatMonthly;
   if ('isQuick' in body || 'is_quick' in body) payload.is_quick = !!(body.isQuick ?? body.is_quick);
   if ('isActive' in body || 'is_active' in body) payload.is_active = !!(body.isActive ?? body.is_active);
   if ('createdBy' in body || 'created_by' in body) payload.created_by = body.createdBy || body.created_by || null;
@@ -551,15 +557,13 @@ async function fetchAllRowsResult(table, select = '*', options = {}) {
 
 async function getBootstrapData() {
   ensureDb();
-  let controlItems = normalizeControlItems(DEFAULT_CONTROL_ITEMS);
-  let controlSettings = normalizeControlSettings({ companyIds: [] });
-  try { controlItems = await readControlItems(); } catch (err) { console.warn('Control items fallback:', err.message); }
-  try { controlSettings = await readControlSettings(); } catch (err) { console.warn('Control settings fallback:', err.message); }
-  const [usersRes, companiesRes, templatesRes, tasksRes, attachmentsRes] = await Promise.all([
+  const [controlItems, controlSettings, usersRes, companiesRes, templatesRes, tasksRes, attachmentsRes] = await Promise.all([
+    readControlItems().catch(err => { console.warn('Control items fallback:', err.message); return normalizeControlItems(DEFAULT_CONTROL_ITEMS); }),
+    readControlSettings().catch(err => { console.warn('Control settings fallback:', err.message); return normalizeControlSettings({ companyIds: [] }); }),
     fetchAllRowsResult('app_users', '*', { order: { column: 'created_at', ascending: true } }),
     fetchAllRowsResult('companies', '*', { order: { column: 'created_at', ascending: true } }),
     fetchAllRowsResult('task_templates', '*', { order: { column: 'created_at', ascending: true } }),
-    fetchAllRowsResult('tasks', '*', { order: { column: 'created_at', ascending: false } }),
+    fetchAllRowsResult('tasks', '*', { order: { column: 'created_at', ascending: false }, stableId: true }),
     fetchAllRowsResult('task_attachments', 'task_id,file_name,file_type')
   ]);
   for (const r of [usersRes, companiesRes, templatesRes, tasksRes]) if (r.error) throw r.error;
@@ -579,21 +583,21 @@ async function getBootstrapData() {
 
 
 async function getBootstrapDataCached({ force = false } = {}) {
-  if (!force && BOOTSTRAP_CACHE_SECONDS > 0 && bootstrapCache.json && bootstrapCacheAgeMs() <= BOOTSTRAP_CACHE_SECONDS * 1000) {
-    return bootstrapCache.json;
-  }
-  const data = await getBootstrapData();
-  try {
-    const bytes = Buffer.byteLength(JSON.stringify(data));
-    if (BOOTSTRAP_CACHE_SECONDS > 0 && bytes <= BOOTSTRAP_CACHE_MAX_BYTES) {
-      bootstrapCache = { time: Date.now(), json: data, bytes };
-    } else {
-      invalidateBootstrapCache();
-    }
-  } catch (_) {
-    invalidateBootstrapCache();
-  }
-  return data;
+  if (!force && BOOTSTRAP_CACHE_SECONDS > 0 && bootstrapCache.json && bootstrapCacheAgeMs() <= BOOTSTRAP_CACHE_SECONDS * 1000) return bootstrapCache.json;
+  const epoch = bootstrapEpoch;
+  if (!force && bootstrapPending?.epoch === epoch) return bootstrapPending.promise;
+  const pending = { epoch, promise: null };
+  pending.promise = getBootstrapData().then(data => {
+    try {
+      if (epoch === bootstrapEpoch) {
+        const bytes = Buffer.byteLength(JSON.stringify(data));
+        if (BOOTSTRAP_CACHE_SECONDS > 0 && bytes <= BOOTSTRAP_CACHE_MAX_BYTES) bootstrapCache = { time: Date.now(), json: data, bytes };
+      }
+    } catch (_) {}
+    return data;
+  }).finally(() => { if (bootstrapPending === pending) bootstrapPending = null; });
+  if (!force) bootstrapPending = pending;
+  return pending.promise;
 }
 
 async function sendTelegramMessage(toChatId, text) {
@@ -1665,6 +1669,7 @@ app.post('/api/tasks', async (req, res) => {
     ].filter(Boolean).join('\n')));
     if (!payload.assignee_id && !notRequiredControl) return res.status(400).json({ ok: false, error: 'Xodim tanlang' });
     if (!payload.title) return res.status(400).json({ ok: false, error: 'Topshiriq nomi majburiy' });
+    if (payload.repeat_monthly && ['Bajarildi','Direktor tasdiqladi'].includes(payload.status)) return res.status(400).json({ ok:false, error:'Takroriy topshiriqni avval ochiq holatda yarating' });
     if (payload.status === 'Bajarildi') payload.completed_at = new Date().toISOString();
     const { data, error } = await supabase.from('tasks').insert(payload).select('*').single();
     if (error) throw error;
@@ -1687,6 +1692,7 @@ app.post('/api/tasks/bulk', async (req, res) => {
     const base = taskFromBody(req.body, true);
     if (!base.assignee_id) return res.status(400).json({ ok: false, error: 'Xodim tanlang' });
     if (!base.title) return res.status(400).json({ ok: false, error: 'Topshiriq nomi majburiy' });
+    if (base.repeat_monthly && ['Bajarildi','Direktor tasdiqladi'].includes(base.status)) return res.status(400).json({ ok:false, error:'Takroriy topshiriqni avval ochiq holatda yarating' });
     delete base.company_id;
     const now = new Date().toISOString();
     const rows = companyIds.map(companyId => ({
