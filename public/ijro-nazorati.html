@@ -173,6 +173,10 @@ body{font-family:"Manrope",Inter,Arial,sans-serif} h1,h2,h3,h4,b,.btn,.menu butt
 .monitor-source-badge{display:inline-flex;margin-top:6px;padding:4px 8px;border-radius:999px;font-size:10px;font-weight:900;white-space:nowrap}.monitor-source-badge.report{background:#e6efff;color:#2859b8}.monitor-source-badge.payment{background:#e6f8ef;color:#087a47}.monitor-evidence{font-size:10.5px;margin-top:5px;line-height:1.35}.monitor-tax-row,.tax-map-head{display:grid;grid-template-columns:80px 1.35fr 1.4fr 1fr 1fr 88px 44px;gap:8px;align-items:center;margin-bottom:8px}.tax-map-head{font-size:10px;font-weight:900;color:var(--text-soft);padding:0 4px}@media(max-width:900px){.monitor-tax-row,.tax-map-head{grid-template-columns:1fr}.tax-map-head{display:none}}
 
 </style>
+<style>
+.ijro-worklist{display:grid;gap:14px}.ijro-worklist-filters{display:flex;flex-wrap:wrap;gap:10px;align-items:end}.ijro-worklist-filters label{display:grid;min-width:155px;max-width:100%;gap:4px;color:var(--text-soft);font-size:12px}.ijro-worklist-filters select{width:100%}.ijro-worklist-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.ijro-worklist-card{min-width:0;border:1px solid var(--line);background:var(--surface);border-radius:15px;padding:13px}.ijro-worklist-card h4{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:0 0 9px;font-size:14px}.ijro-worklist-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:start;gap:8px;border-top:1px solid var(--line);padding:8px 0}.ijro-worklist-row .row-check{margin-top:3px}.ijro-worklist-row strong{display:block;overflow-wrap:anywhere}.ijro-worklist-row .soft-caption{overflow-wrap:anywhere}.ijro-worklist-scroll{max-height:330px;overflow:auto}.ijro-bulk-status{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.ijro-bulk-status label{margin:0}.ijro-bulk-status select{width:auto;min-width:150px}.ijro-bulk-result{padding:9px 12px;margin:0 0 10px;border:1px solid var(--line);border-radius:12px;background:var(--surface);line-height:1.5}.ijro-bulk-result ul{margin:4px 0 0;padding-left:20px;overflow-wrap:anywhere;max-height:170px;overflow:auto}
+@media(max-width:760px){.ijro-worklist-grid{grid-template-columns:minmax(0,1fr)}.ijro-bulk-status{width:100%}.ijro-bulk-status select{max-width:100%;flex:1 1 140px}.ijro-worklist-card{padding:10px}}
+</style>
 </head>
 <body>
 <div id="root"><div class="loading">Yuklanmoqda...</div></div>
@@ -205,6 +209,14 @@ const PAGE_SIZE_OPTIONS = [10,50,100,1000,2000,5000];
 let companyPageSize = PAGE_SIZE_OPTIONS.includes(Number(localStorage.getItem(COMPANY_PAGE_SIZE_KEY))) ? Number(localStorage.getItem(COMPANY_PAGE_SIZE_KEY)) : PAGE_SIZE_DEFAULT;
 let taskPageSize = PAGE_SIZE_OPTIONS.includes(Number(localStorage.getItem(TASK_PAGE_SIZE_KEY))) ? Number(localStorage.getItem(TASK_PAGE_SIZE_KEY)) : PAGE_SIZE_DEFAULT;
 let selectedTaskIds = new Set();
+const BULK_TASK_LIMIT = 100;
+let bulkStatusValue = '';
+let bulkStatusBusy = false;
+let bulkStatusResult = null;
+let todayMonitor = { data:null, error:'', at:0, pending:false };
+let todayFilters = { companyId:'', assigneeId:'' };
+let soliqReviewOnly = false;
+let soliqReviewFilters={controlMonth:'',reportPeriod:'',query:'',pending:'',error:''};
 const CONTROL_MONTH_KEY = 'ijro_control_board_month';
 const CONTROL_COMPANY_FILTER_KEY = 'ijro_control_company_filter';
 let controlBoardMonth = localStorage.getItem(CONTROL_MONTH_KEY) || new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Tashkent'}).slice(0,7);
@@ -490,10 +502,11 @@ async function login(){
     renderLogin();
   }
 }
-function logout(renderNow=true){ currentUser = null; sessionStorage.removeItem('ijro_current_user'); if(renderNow) renderLogin(); }
+function logout(renderNow=true){ selectedTaskIds.clear(); bulkStatusValue=''; bulkStatusResult=null; todayMonitor={data:null,error:'',at:0,pending:false}; todayFilters={companyId:'',assigneeId:''}; soliqReviewOnly=false; soliqReviewFilters={controlMonth:'',reportPeriod:'',query:'',pending:'',error:''}; currentUser = null; sessionStorage.removeItem('ijro_current_user'); if(renderNow) renderLogin(); }
 function render(){
   if(!currentUser) return renderLogin();
   $('root').innerHTML = `<div class="app"><div class="shell">${topbar()}${dashboard()}<div class="layout">${sidebar()}<div class="panel"><div class="panel-head"><h3>${viewTitle()}</h3><div>${headerAction()}</div></div><div class="panel-body">${mainView()}</div></div></div></div></div>${modalHtml()}`;
+  updateBulkTaskControls();
   ensureCountdownTimer();
   setTimeout(updateCountdowns,0);
 }
@@ -527,7 +540,7 @@ function todayPlanSection(tasks){
   const done = today.filter(t=>isDone(t.status));
   const risk = today.filter(t=>isDueWithinMs(t,3600000) || isOverdue(t));
   const card=(label,value)=>`<div class="today-plan-card"><span>${label}</span><b>${value}</b></div>`;
-  return `<div class="panel control-center"><div class="panel-head"><h3>Bugungi ish rejasi</h3><span class="soft-caption">${currentUser.role==='employee'?'faqat sizning topshiriqlaringiz':'barcha korxonalar va xodimlar'}</span></div><div class="panel-body"><div class="today-plan-grid">${card('Bugun bajarilishi kerak',today.length)}${card('Bugun boshlanmagan',notStarted.length)}${card('Bugun jarayonda',progress.length)}${card('Bugun bajarildi',done.length)}${card('Kechikish xavfi bor',risk.length)}</div></div></div>`;
+  return `<div class="panel control-center"><div class="panel-head"><h3>Bugungi ish rejasi</h3><button class="btn secondary small" onclick="setView('today')">Bugungi ishlar</button><span class="soft-caption">${currentUser.role==='employee'?'faqat sizning topshiriqlaringiz':'barcha korxonalar va xodimlar'}</span></div><div class="panel-body"><div class="today-plan-grid">${card('Bugun bajarilishi kerak',today.length)}${card('Bugun boshlanmagan',notStarted.length)}${card('Bugun jarayonda',progress.length)}${card('Bugun bajarildi',done.length)}${card('Kechikish xavfi bor',risk.length)}</div></div></div>`;
 }
 function employeePrioritySort(rows){
   return rows.slice().sort((a,b)=>{
@@ -606,8 +619,24 @@ function controlMarker(task){
   if(!month || !itemId) return null;
   return { month, itemId, itemName };
 }
-function controlTasksFor(month){ return state.tasks.filter(t=>{ const m=controlMarker(t); return m && m.month===month && t.isActive!==false; }); }
-function controlTaskFor(companyId,itemId,month){ return controlTasksFor(month).filter(t=>t.companyId===companyId && controlMarker(t)?.itemId===itemId).sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||'')))[0] || null; }
+let controlIndex={tasks:null,items:null,byMonth:new Map(),byCell:new Map()};
+function getControlIndex(){
+  if(controlIndex.tasks===state.tasks && controlIndex.items===state.controlItems) return controlIndex;
+  const byMonth=new Map(),byCell=new Map();
+  for(const t of state.tasks){
+    if(t.isActive===false) continue;
+    const m=controlMarker(t);
+    if(!m) continue;
+    if(!byMonth.has(m.month)) byMonth.set(m.month,[]);
+    byMonth.get(m.month).push(t);
+    const key=JSON.stringify([m.month,t.companyId,m.itemId]);
+    const old=byCell.get(key);
+    if(!old || String(t.createdAt||'').localeCompare(String(old.createdAt||''))>0) byCell.set(key,t);
+  }
+  return controlIndex={tasks:state.tasks,items:state.controlItems,byMonth,byCell};
+}
+function controlTasksFor(month){return getControlIndex().byMonth.get(month)||[];}
+function controlTaskFor(companyId,itemId,month){return getControlIndex().byCell.get(JSON.stringify([month,companyId,itemId]))||null;}
 function isControlNotRequired(task){ const text=String([task?.directorNote,task?.employeeNote,task?.description,task?.title].filter(Boolean).join('\n')); return /\[TopshirishZarurEmas\]|Topshirish zarur emas/i.test(text); }
 function stripControlTechnicalMarkers(text){ return stripTaskTimeMarker(String(text||'').replace(/\[NazoratJadvali\][\s\S]*?(?=\n\[[^\]]+\]|$)/ig,'').replace(/\[TopshirishZarurEmas\][^\n]*/ig,'')).trim(); }
 function controlStatus(task){
@@ -719,23 +748,29 @@ async function saveControlBulkTasks(){
     await loadData(); closeModal(); render(); alert(`Tayyor: yaratildi ${created} ta, yangilandi ${updated} ta, o‘tkazildi ${skipped} ta.`);
   }catch(err){ alert(err.message); }
 }
-function exportControlMatrixExcel(){
-  const table=$('controlBoardTable'); if(!table) return alert('Jadval topilmadi');
-  const html=`<html><head><meta charset="UTF-8"><style>table{border-collapse:collapse}th,td{border:1px solid #333;padding:6px;text-align:center}th:first-child,td:first-child{text-align:left;font-weight:bold}
-/* Stage 8.3.4 — large task lists and bulk problem delete */
-.task-bulk-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;border:1px solid var(--line);border-radius:16px;background:linear-gradient(135deg,rgba(239,83,80,.06),rgba(245,158,11,.05));padding:10px 12px;margin:0 0 12px}.task-bulk-toolbar .bulk-counter{font-size:12px;font-weight:900;color:var(--text-soft);margin-right:auto}.task-select-cell{width:38px;text-align:center}.task-row-problem td{background:rgba(239,83,80,.045)}.page-size-control select{min-width:86px}.soft-danger-note{font-size:12px;color:var(--text-soft);font-weight:800}
-
-
-/* Stage 8.4 — Elektron arxiv va baza takomillashtirish markazi */
-.archive-hero{background:linear-gradient(135deg,rgba(74,79,193,.13),rgba(11,185,106,.08));border:1px solid var(--line);border-radius:24px;padding:18px;margin-bottom:16px}.archive-hero h3{margin:0 0 6px;color:var(--text)}.archive-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin:16px 0}.archive-card{border:1px solid var(--line);background:var(--card);border-radius:20px;padding:16px;box-shadow:0 10px 24px rgba(15,23,42,.06)}.archive-card span{display:block;color:var(--text-soft);font-size:12px;font-weight:800}.archive-card b{display:block;font-size:26px;margin-top:6px;color:var(--text)}.archive-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}.archive-plan{display:grid;gap:10px}.archive-plan-item{border:1px solid var(--line);border-radius:16px;padding:13px;background:var(--surface)}.archive-plan-item b{color:var(--text)}.archive-plan-item p{margin:6px 0 0;color:var(--text-soft);font-size:12px;line-height:1.45}.stage-pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;background:rgba(74,79,193,.10);color:var(--primary);font-weight:900;font-size:12px;padding:6px 10px}
-
-</style><style>
-.monitor-source-badge{display:inline-flex;margin-top:6px;padding:4px 8px;border-radius:999px;font-size:10px;font-weight:900;white-space:nowrap}.monitor-source-badge.report{background:#e6efff;color:#2859b8}.monitor-source-badge.payment{background:#e6f8ef;color:#087a47}.monitor-evidence{font-size:10.5px;margin-top:5px;line-height:1.35}.monitor-tax-row,.tax-map-head{display:grid;grid-template-columns:80px 1.35fr 1.4fr 1fr 1fr 88px 44px;gap:8px;align-items:center;margin-bottom:8px}.tax-map-head{font-size:10px;font-weight:900;color:var(--text-soft);padding:0 4px}@media(max-width:900px){.monitor-tax-row,.tax-map-head{grid-template-columns:1fr}.tax-map-head{display:none}}
-
-</style>
-</head><body><h3>Rahbar oylik nazorat jadvali — ${escapeHtml(controlBoardMonth)}</h3>${table.outerHTML}</body></html>`;
-  const blob=new Blob([html],{type:'application/vnd.ms-excel;charset=utf-8'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='nazorat_jadvali_'+controlBoardMonth+'.xls'; document.body.appendChild(a); a.click(); setTimeout(()=>{URL.revokeObjectURL(a.href); a.remove();},500);
+async function downloadIjroWorkbook(fileName,sheetName,rows,widths){
+  try{
+    const { makeWorkbook } = await import('/modules/export-xlsx.mjs');
+    const url = URL.createObjectURL(makeWorkbook({sheetName,rows,widths}));
+    const link = document.createElement('a');
+    link.href=url; link.download=fileName;
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);
+  }catch(error){alert('Excel fayli tayyorlanmadi: '+(error?.message||'noma’lum xato'));}
 }
+function exportControlMatrixExcel(){
+  const month=controlBoardMonth, items=controlItemsForMonth(month), companies=controlVisibleCompanies();
+  const rows=[['Nazorat oyi','Korxona','STIR',...items.map(i=>i.name)]];
+  for(const c of companies){
+    rows.push([month,c.name,String(c.tin||''),...items.map(i=>{
+      const {task,status}=controlCellState(c.id,i,month);
+      const assignee=task?.assigneeId?byId(state.users,task.assigneeId)?.name||'':'';
+      return status.label+(assignee?' / '+assignee:'');
+    })]);
+  }
+  return downloadIjroWorkbook('nazorat_jadvali_'+month+'.xlsx','Nazorat jadvali',rows,[15,38,16]);
+}
+
 
 function dashboard(){
   const tasks = currentUser.role === 'employee' ? state.tasks.filter(t => t.assigneeId === currentUser.id) : state.tasks;
@@ -754,13 +789,13 @@ function dashboard(){
   return `<div class="section-stack"><div class="overview-grid">${normalCards}${dueCard}</div>${todayPlanSection(tasks)}${currentUser.role==='director'?controlCenterSection(tasks):''}${analyticsSection(tasks)}</div>`;
 }
 function sidebar(){
-  if(currentUser.role==='employee') return `<div class="panel"><div class="panel-head"><h3 class="section-title"><img class="mini-logo" src="${BRAND_LOGO}" alt="logo">Menyu</h3></div><div class="menu"><button class="${currentView==='my'?'active':''}" onclick="setView('my')"><span class="menu-left">${menuItemIcon('tasks')}Topshiriqlarim</span><span>${state.tasks.filter(t=>t.assigneeId===currentUser.id).length}</span></button><button class="${currentView==='kanban'?'active':''}" onclick="setView('kanban')"><span class="menu-left">${menuItemIcon('kanban')}Topshiriqlar doskasi</span><span>${state.tasks.filter(t=>t.assigneeId===currentUser.id).length}</span></button><button class="${currentView==='calendar'?'active':''}" onclick="setView('calendar')"><span class="menu-left">${menuItemIcon('calendar')}Kalendar</span><span>${state.tasks.filter(t=>t.assigneeId===currentUser.id && t.deadline).length}</span></button><button class="${currentView==='overdue'?'active':''}" onclick="setView('overdue')"><span class="menu-left">${menuItemIcon('warning')}Kechikkan</span><span>${state.tasks.filter(t=>t.assigneeId===currentUser.id && isOverdue(t)).length}</span></button></div></div>`;
-  return `<div class="panel"><div class="panel-head"><h3 class="section-title"><img class="mini-logo" src="${BRAND_LOGO}" alt="logo">Menyu</h3></div><div class="menu"><button class="${currentView==='companies'?'active':''}" onclick="setView('companies')"><span class="menu-left">${menuItemIcon('building')}Korxonalar</span><span>${state.companies.length}</span></button><button class="${currentView==='control'?'active':''}" onclick="setView('control')"><span class="menu-left">${menuItemIcon('dashboard')}Nazorat jadvali</span><span>${controlItemsForMonth(controlBoardMonth).length}</span></button><button class="${currentView==='tasks'?'active':''}" onclick="setView('tasks')"><span class="menu-left">${menuItemIcon('tasks')}Topshiriqlar</span><span>${state.tasks.length}</span></button><button class="${currentView==='kanban'?'active':''}" onclick="setView('kanban')"><span class="menu-left">${menuItemIcon('kanban')}Topshiriqlar doskasi</span><span>${state.tasks.length}</span></button><button class="${currentView==='calendar'?'active':''}" onclick="setView('calendar')"><span class="menu-left">${menuItemIcon('calendar')}Kalendar</span><span>${state.tasks.filter(t=>t.deadline).length}</span></button><button class="${currentView==='quick'?'active':''}" onclick="setView('quick')"><span class="menu-left">${menuItemIcon('quick')}Tezkor</span><span>${state.tasks.filter(t=>t.isQuick).length}</span></button><button class="${currentView==='overdue'?'active':''}" onclick="setView('overdue')"><span class="menu-left">${menuItemIcon('warning')}Kechikkan</span><span>${state.tasks.filter(isOverdue).length}</span></button><button class="${currentView==='reports'?'active':''}" onclick="setView('reports')"><span class="menu-left">${menuItemIcon('reports')}Hisobotlar</span><span>${state.tasks.length}</span></button><button class="${currentView==='employees'?'active':''}" onclick="setView('employees')"><span class="menu-left">${menuItemIcon('users')}Xodimlar</span><span>${state.users.length}</span></button><button class="${currentView==='templates'?'active':''}" onclick="setView('templates')"><span class="menu-left">${menuItemIcon('templates')}Spravochnik</span><span>${state.taskTemplates.length}</span></button></div></div>`;
+  if(currentUser.role==='employee') return `<div class="panel"><div class="panel-head"><h3 class="section-title"><img class="mini-logo" src="${BRAND_LOGO}" alt="logo">Menyu</h3></div><div class="menu"><button class="${currentView==='today'?'active':''}" onclick="setView('today')"><span class="menu-left">${menuItemIcon('calendar')}Bugungi ishlar</span></button><button class="${currentView==='my'?'active':''}" onclick="setView('my')"><span class="menu-left">${menuItemIcon('tasks')}Topshiriqlarim</span><span>${state.tasks.filter(t=>t.assigneeId===currentUser.id).length}</span></button><button class="${currentView==='kanban'?'active':''}" onclick="setView('kanban')"><span class="menu-left">${menuItemIcon('kanban')}Topshiriqlar doskasi</span><span>${state.tasks.filter(t=>t.assigneeId===currentUser.id).length}</span></button><button class="${currentView==='calendar'?'active':''}" onclick="setView('calendar')"><span class="menu-left">${menuItemIcon('calendar')}Kalendar</span><span>${state.tasks.filter(t=>t.assigneeId===currentUser.id && t.deadline).length}</span></button><button class="${currentView==='overdue'?'active':''}" onclick="setView('overdue')"><span class="menu-left">${menuItemIcon('warning')}Kechikkan</span><span>${state.tasks.filter(t=>t.assigneeId===currentUser.id && isOverdue(t)).length}</span></button></div></div>`;
+  return `<div class="panel"><div class="panel-head"><h3 class="section-title"><img class="mini-logo" src="${BRAND_LOGO}" alt="logo">Menyu</h3></div><div class="menu"><button class="${currentView==='today'?'active':''}" onclick="setView('today')"><span class="menu-left">${menuItemIcon('calendar')}Bugungi ishlar</span></button><button class="${currentView==='companies'?'active':''}" onclick="setView('companies')"><span class="menu-left">${menuItemIcon('building')}Korxonalar</span><span>${state.companies.length}</span></button><button class="${currentView==='control'?'active':''}" onclick="setView('control')"><span class="menu-left">${menuItemIcon('dashboard')}Nazorat jadvali</span><span>${controlItemsForMonth(controlBoardMonth).length}</span></button><button class="${currentView==='tasks'?'active':''}" onclick="setView('tasks')"><span class="menu-left">${menuItemIcon('tasks')}Topshiriqlar</span><span>${state.tasks.length}</span></button><button class="${currentView==='kanban'?'active':''}" onclick="setView('kanban')"><span class="menu-left">${menuItemIcon('kanban')}Topshiriqlar doskasi</span><span>${state.tasks.length}</span></button><button class="${currentView==='calendar'?'active':''}" onclick="setView('calendar')"><span class="menu-left">${menuItemIcon('calendar')}Kalendar</span><span>${state.tasks.filter(t=>t.deadline).length}</span></button><button class="${currentView==='quick'?'active':''}" onclick="setView('quick')"><span class="menu-left">${menuItemIcon('quick')}Tezkor</span><span>${state.tasks.filter(t=>t.isQuick).length}</span></button><button class="${currentView==='overdue'?'active':''}" onclick="setView('overdue')"><span class="menu-left">${menuItemIcon('warning')}Kechikkan</span><span>${state.tasks.filter(isOverdue).length}</span></button><button class="${currentView==='reports'?'active':''}" onclick="setView('reports')"><span class="menu-left">${menuItemIcon('reports')}Hisobotlar</span><span>${state.tasks.length}</span></button><button class="${currentView==='employees'?'active':''}" onclick="setView('employees')"><span class="menu-left">${menuItemIcon('users')}Xodimlar</span><span>${state.users.length}</span></button><button class="${currentView==='templates'?'active':''}" onclick="setView('templates')"><span class="menu-left">${menuItemIcon('templates')}Spravochnik</span><span>${state.taskTemplates.length}</span></button></div></div>`;
 }
 
-function headerAction(){ if(currentUser.role !== 'director') return ''; if(currentView==='control') return '<div class="row-actions"><button class="btn secondary" onclick="exportControlMatrixExcel()">Excel</button><button class="btn" onclick="openControlItemsModal()">⚙ Bandlar</button></div>'; if(currentView==='companies') return '<div class="row-actions"><button class="btn secondary" onclick="openBulkTaskForSelected()">Belgilanganlarga topshiriq</button><button class="btn" onclick="openCompanyModal()">+ Korxona qo‘shish</button></div>'; if(currentView==='employees') return '<button class="btn" onclick="openUserModal()">+ Xodim qo‘shish</button>'; if(currentView==='templates') return '<button class="btn" onclick="openTemplateModal()">+ Spravochnik qo‘shish</button>'; if(currentView==='quick') return '<button class="btn" onclick="openTaskModal(null,true)">+ Tezkor topshiriq</button>'; if(currentView==='reports') return '<button class="btn" onclick="exportReportsExcel()">Excel yuklab olish</button>'; if(currentView==='kanban' || currentView==='calendar') return '<button class="btn" onclick="openTaskModal()">+ Topshiriq qo‘shish</button>'; return '<button class="btn" onclick="openTaskModal()">+ Topshiriq qo‘shish</button>'; }
+function headerAction(){ if(currentView==='today') return ''; if(currentUser.role !== 'director') return ''; if(currentView==='control') return '<div class="row-actions"><button class="btn secondary" onclick="exportControlMatrixExcel()">Excel</button><button class="btn" onclick="openControlItemsModal()">⚙ Bandlar</button></div>'; if(currentView==='companies') return '<div class="row-actions"><button class="btn secondary" onclick="openBulkTaskForSelected()">Belgilanganlarga topshiriq</button><button class="btn" onclick="openCompanyModal()">+ Korxona qo‘shish</button></div>'; if(currentView==='employees') return '<button class="btn" onclick="openUserModal()">+ Xodim qo‘shish</button>'; if(currentView==='templates') return '<button class="btn" onclick="openTemplateModal()">+ Spravochnik qo‘shish</button>'; if(currentView==='quick') return '<button class="btn" onclick="openTaskModal(null,true)">+ Tezkor topshiriq</button>'; if(currentView==='reports') return '<button class="btn" onclick="exportReportsExcel()">Excel yuklab olish</button>'; if(currentView==='kanban' || currentView==='calendar') return '<button class="btn" onclick="openTaskModal()">+ Topshiriq qo‘shish</button>'; return '<button class="btn" onclick="openTaskModal()">+ Topshiriq qo‘shish</button>'; }
 
-function viewTitle(){ if(currentUser.role==='employee'){ if(currentView==='overdue') return 'Kechikkan topshiriqlar'; if(currentView==='kanban') return 'Topshiriqlar doskasi'; if(currentView==='calendar') return 'Kalendar'; return 'Mening topshiriqlarim'; } if(currentView==='control') return 'Rahbar oylik nazorat jadvali'; if(currentView==='companies') return 'Korxonalar'; if(currentView==='tasks') return selectedCompanyId ? escapeHtml(byId(state.companies, selectedCompanyId)?.name || 'Korxona') + ' topshiriqlari' : 'Barcha topshiriqlar'; if(currentView==='kanban') return 'Topshiriqlar doskasi'; if(currentView==='calendar') return 'Kalendar'; if(currentView==='quick') return 'Tezkor topshiriqlar'; if(currentView==='overdue') return 'Kechikkan topshiriqlar'; if(currentView==='reports') return 'Hisobotlar'; if(currentView==='employees') return 'Xodimlar'; if(currentView==='templates') return 'Spravochnik'; return 'Panel'; }
+function viewTitle(){ if(currentView==='today') return 'Bugungi ishlar'; if(currentUser.role==='employee'){ if(currentView==='overdue') return 'Kechikkan topshiriqlar'; if(currentView==='kanban') return 'Topshiriqlar doskasi'; if(currentView==='calendar') return 'Kalendar'; return 'Mening topshiriqlarim'; } if(currentView==='control') return 'Rahbar oylik nazorat jadvali'; if(currentView==='companies') return 'Korxonalar'; if(currentView==='tasks') return selectedCompanyId ? escapeHtml(byId(state.companies, selectedCompanyId)?.name || 'Korxona') + ' topshiriqlari' : 'Barcha topshiriqlar'; if(currentView==='kanban') return 'Topshiriqlar doskasi'; if(currentView==='calendar') return 'Kalendar'; if(currentView==='quick') return 'Tezkor topshiriqlar'; if(currentView==='overdue') return 'Kechikkan topshiriqlar'; if(currentView==='reports') return 'Hisobotlar'; if(currentView==='employees') return 'Xodimlar'; if(currentView==='templates') return 'Spravochnik'; return 'Panel'; }
 
 
 function setView(view){ currentView = view; if(!['tasks','kanban','calendar'].includes(view)) selectedCompanyId = null; if(view==='companies') listPages.companies=1; if(view==='tasks') listPages.tasks=1; render(); }
@@ -768,6 +803,7 @@ function openCompany(id){ selectedCompanyId = id; currentView = 'tasks'; listPag
 function backToCompanies(){ selectedCompanyId = null; currentView = 'companies'; render(); }
 function visibleTasks(){ if(currentUser.role==='employee') return state.tasks.filter(t=>t.assigneeId===currentUser.id); if(selectedCompanyId) return state.tasks.filter(t=>t.companyId===selectedCompanyId); return state.tasks; }
 function mainView(){
+  if(currentView==='today') return todayWorklistView();
   if(currentUser.role==='employee'){ if(currentView==='kanban') return kanbanView(); if(currentView==='calendar') return calendarView(); return tasksTable(currentView==='overdue'?visibleTasks().filter(isOverdue):visibleTasks(), false); }
   if(currentView==='control') return controlBoardView();
   if(currentView==='companies') return companiesTable();
@@ -892,16 +928,198 @@ function companiesTable(){
 
 
 function isProblemTask(t){ return !!t && (t.status==='Bajarilmadi' || t.status==='Bekor qilindi' || t.status==='Qayta ishlashga qaytarildi' || isOverdue(t)); }
-function toggleTaskSelection(id, checked){ if(checked) selectedTaskIds.add(id); else selectedTaskIds.delete(id); const el=$('bulkSelectedCount'); if(el) el.textContent=selectedTaskIds.size; }
-function clearTaskSelection(){ selectedTaskIds.clear(); render(); }
-function toggleVisibleProblemTasks(ids, checked){ (ids||[]).forEach(id=>{ if(checked) selectedTaskIds.add(id); else selectedTaskIds.delete(id); }); render(); }
+function bulkTaskStatuses(){
+  return currentUser?.role==='director' ? statusList : ['Qabul qilindi','Bajarilmoqda','Bajarildi','Bajarilmadi'];
+}
+function canSelectBulkTask(task){
+  return !!task && task.isActive!==false && !!currentUser &&
+    (currentUser.role==='director' || (currentUser.role==='employee' && task.assigneeId===currentUser.id && task.status!=='Direktor tasdiqladi' && task.status!=='Bekor qilindi'));
+}
+function updateBulkTaskControls(){
+  const counter=$('bulkSelectedCount');
+  if(counter) counter.textContent=selectedTaskIds.size;
+  const apply=$('bulkStatusApply');
+  if(apply) apply.disabled=bulkStatusBusy || !selectedTaskIds.size || !bulkStatusValue;
+  for(const check of document.querySelectorAll('[data-bulk-page]')){
+    const ids=JSON.parse(check.dataset.bulkPage);
+    const n=ids.filter(id=>selectedTaskIds.has(id)).length;
+    check.checked=!!ids.length && n===ids.length;
+    check.indeterminate=n>0 && n<ids.length;
+  }
+}
+function addBulkTaskSelection(id, checked){
+  if(!checked){ selectedTaskIds.delete(id); return true; }
+  if(selectedTaskIds.has(id)) return true;
+  if(selectedTaskIds.size>=BULK_TASK_LIMIT || !canSelectBulkTask(byId(state.tasks,id))) return false;
+  selectedTaskIds.add(id);
+  return true;
+}
+function toggleTaskSelection(id, checked, input){
+  if(bulkStatusBusy || !addBulkTaskSelection(id,checked)){
+    if(input) input.checked=selectedTaskIds.has(id);
+    if(!bulkStatusBusy && selectedTaskIds.size>=BULK_TASK_LIMIT) alert('Bir amal uchun 100 tagacha topshiriq belgilang.');
+  }
+  updateBulkTaskControls();
+}
+function clearTaskSelection(){ if(!bulkStatusBusy){ selectedTaskIds.clear(); bulkStatusResult=null; render(); } }
+function toggleVisibleProblemTasks(ids, checked){
+  if(bulkStatusBusy) return;
+  let capped=false;
+  for(const id of ids||[]) if(!addBulkTaskSelection(id,checked)) capped=true;
+  render();
+  if(capped) alert('Bir amal uchun 100 tagacha topshiriq belgilandi.');
+}
+function setBulkTaskStatus(value){
+  bulkStatusValue=bulkTaskStatuses().includes(value)?value:'';
+  updateBulkTaskControls();
+}
+function taskBulkToolbar(directorMode=false,problemPageIds=[]){
+  if(!['director','employee'].includes(currentUser?.role)) return '';
+  const disabled=bulkStatusBusy?'disabled':'';
+  return `<div class="task-bulk-toolbar"><div class="ijro-bulk-status">
+    <label for="bulkTaskStatus">Yangi holat</label><select id="bulkTaskStatus" onchange="setBulkTaskStatus(this.value)" ${disabled}><option value="">Holatni tanlang</option>${bulkTaskStatuses().map(s=>`<option ${s===bulkStatusValue?'selected':''}>${s}</option>`).join('')}</select>
+    <button id="bulkStatusApply" class="btn small" onclick="applySelectedTaskStatus()" ${bulkStatusBusy||!selectedTaskIds.size||!bulkStatusValue?'disabled':''}>${bulkStatusBusy?'Yangilanmoqda…':'Holatni qo‘llash'}</button>
+    <button class="btn ghost small" onclick="clearTaskSelection()" ${disabled}>Belgilarni tozalash</button>
+    <span class="bulk-counter">Belgilangan: <b id="bulkSelectedCount">${selectedTaskIds.size}</b> / ${BULK_TASK_LIMIT}</span>
+  </div><span class="soft-caption">Belgilar sahifa va filtr almashganda saqlanadi.</span>${directorMode?`<button class="btn secondary small" onclick="toggleVisibleProblemTasks(JSON.parse(this.dataset.ids),true)" data-ids="${escapeHtml(JSON.stringify(problemPageIds))}" ${disabled}>Shu sahifadagi muammolilarni belgilash</button><button class="btn danger small" onclick="bulkDeleteSelectedTasks()" ${disabled}>Faqat muammolilarni o‘chirish</button>`:''}</div>${bulkStatusResult?`<div class="ijro-bulk-result" role="status"><b>Yangilandi: ${bulkStatusResult.updated} · O‘zgarmadi: ${bulkStatusResult.unchanged} · Xato: ${bulkStatusResult.failed.length}</b>${bulkStatusResult.failed.length?`<p>Xato bo‘lgan topshiriqlar belgilangan holda qoldi.</p><ul>${bulkStatusResult.failed.map(x=>`<li>${escapeHtml(x.title)}: ${escapeHtml(x.error)}</li>`).join('')}</ul>`:''}</div>`:''}`;
+}
+async function applySelectedTaskStatus(){
+  if(bulkStatusBusy || !currentUser) return;
+  const actor=currentUser, status=bulkStatusValue, ids=[...selectedTaskIds];
+  if(!bulkTaskStatuses().includes(status) || !ids.length || ids.length>BULK_TASK_LIMIT) return;
+  if(['Bekor qilindi','Bajarilmadi'].includes(status) && !confirm(`${ids.length} ta belgilangan topshiriqqa «${status}» holati qo‘yilsinmi?`)) return;
+  const result={updated:0,unchanged:0,failed:[]};
+  const sessionMatches=()=>currentUser===actor || (currentUser?.id===actor.id && currentUser?.role===actor.role);
+  bulkStatusBusy=true; bulkStatusResult=null; render();
+  let cursor=0;
+  try{
+    // Reuse the existing single-task API and cap concurrent writes.
+    await Promise.all(Array.from({length:Math.min(ids.length,2)},async()=>{
+      while(cursor<ids.length && sessionMatches()){
+        const id=ids[cursor++], task=byId(state.tasks,id), title=task?.title||'Topshiriq';
+        try{
+          if(!canSelectBulkTask(task)) throw new Error('Topshiriqni o‘zgartirib bo‘lmaydi.');
+          if(task.status===status){ result.unchanged++; selectedTaskIds.delete(id); continue; }
+          if(status==='Direktor tasdiqladi' && task.status!=='Bajarildi') throw new Error('Avval «Bajarildi» holatiga o‘tkazing.');
+          const payload={status,actorId:actor.id,notifyCustomer:false};
+          const path='/api/tasks/'+encodeURIComponent(id);
+          const res=status==='Direktor tasdiqladi'
+            ? await api(path+'/confirm',{method:'POST',body:JSON.stringify({...payload,directorNote:task.directorNote||''})})
+            : await api(path,{method:'PUT',body:JSON.stringify(payload)});
+          if(!sessionMatches()) continue;
+          const row=byId(state.tasks,id);
+          if(row) Object.assign(row,res.data||{}, {status,hasAudioAttachment:row.hasAudioAttachment||!!res.data?.hasAudioAttachment});
+          result.updated++;
+          selectedTaskIds.delete(id);
+        }catch(err){
+          if(sessionMatches()) result.failed.push({title,error:err?.message||'Saqlanmadi.'});
+        }
+      }
+    }));
+    if(sessionMatches()){ bulkStatusResult=result; saveBootstrapCache(); }
+  }finally{ bulkStatusBusy=false; if(sessionMatches()) render(); }
+}
+
+function worklistDeadline(t){
+  const day=String(t.deadline||'').slice(0,10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(day)?Date.parse(day+'T'+(getTaskTime(t)||'23:59')+':00+05:00'):NaN;
+}
+async function loadTodaySoliq(force=false){
+  if(currentUser?.role!=='director' || todayMonitor.pending || (!force&&Date.now()-todayMonitor.at<60000)) return;
+  const cache=todayMonitor;
+  cache.pending=true;cache.error=''; if(force) render();
+  try{const r=await api('/api/soliq-monitor/summary'); cache.data=r.data||{};}
+  catch(err){cache.error=err?.message||'Ma’lumot olinmadi.';}
+  finally{cache.at=Date.now();cache.pending=false;if(currentView==='today'&&todayMonitor===cache) render();}
+}
+function setTodayFilter(name,value){
+  if(name==='companyId' || (name==='assigneeId' && currentUser?.role==='director')) todayFilters[name]=value;
+  render();
+}
+function openSoliqReview(){
+  if(currentUser?.role!=='director') return;
+  soliqReviewOnly=true;
+  soliqReviewFilters.controlMonth=''; soliqReviewFilters.reportPeriod='';
+  setView('soliq-monitor');
+}
+function setSoliqReviewOnly(value){ soliqReviewOnly=value; refreshSoliqReviewRows(); }
+function setSoliqReviewPeriod(key,value){
+  if(!['controlMonth','reportPeriod'].includes(key)) return;
+  soliqReviewFilters[key]=/^\d{4}-\d{2}$/.test(value)?value:'';
+  refreshSoliqReviewRows();
+}
+function soliqReviewQuery(){
+  const q=new URLSearchParams({limit:'500'});
+  if(soliqReviewOnly) q.set('review','1');
+  for(const key of ['controlMonth','reportPeriod']) if(soliqReviewFilters[key]) q.set(key,soliqReviewFilters[key]);
+  return q.toString();
+}
+async function refreshSoliqReviewRows(force=false){
+  if(currentUser?.role!=='director') return;
+  const q=soliqReviewQuery(), f=soliqReviewFilters;
+  if(!force && (f.pending===q || (f.query===q && !f.error))) return;
+  f.pending=q; f.error='';
+  if(currentView==='soliq-monitor' && soliqMonitorCache.summary) render();
+  try{
+    const r=await api('/api/soliq-monitor/imports?'+q);
+    if(f===soliqReviewFilters && q===soliqReviewQuery()){
+      soliqMonitorCache.imports=r.data||[]; f.query=q;
+    }
+  }catch(err){ if(f===soliqReviewFilters && q===soliqReviewQuery()) f.error=err.message; }
+  finally{ if(f.pending===q) f.pending=''; if(f===soliqReviewFilters && currentView==='soliq-monitor') render(); }
+}
+function soliqImportNeedsReview(row){
+  const action=String(row?.auto_action||'');
+  return /^(review_|bank_executed_review|payment_partial_|payment_pending)/.test(action)
+    || ['mapping_not_found','company_not_found','task_not_found','assignee_mismatch','no_status_action','problem_notified','error','received'].includes(action)
+    || ['problem','rejected','unknown','pending'].includes(String(row?.status_group||''));
+}
+function soliqReviewActionLabel(action){
+  const key=String(action||'');
+  if(key==='bank_executed_review') return 'Bank bajargan · qarzdorlik tekshiriladi';
+  if(key.startsWith('review_')) return 'Tekshirish kerak';
+  if(key.startsWith('payment_partial_')) return 'To‘lov qisman qayd etildi';
+  if(key==='payment_pending') return 'To‘lov kutilmoqda';
+  return monitorActionText(action);
+}
+function todayWorklistView(){
+  const now=Date.now();
+  const tomorrow=Date.parse(todayISO()+'T00:00:00+05:00')+7*86400000;
+  const scoped=visibleTasks();
+  const companyIds=new Set(scoped.map(t=>t.companyId));
+  const peopleIds=new Set(scoped.map(t=>t.assigneeId));
+  const labelFilter=(label,key,rows)=>`<label>${label}<select aria-label="${label}" data-filter-key="${key}" onchange="setTodayFilter(this.dataset.filterKey,this.value)"><option value="">Barchasi</option>${rows.slice().sort((a,b)=>String(a.name||'').localeCompare(String(b.name||''))).map(r=>`<option value="${escapeHtml(r.id)}" ${todayFilters[key]===r.id?'selected':''}>${escapeHtml(r.name||'Nomsiz')}</option>`).join('')}</select></label>`;
+  const filters=`<div class="ijro-worklist-filters">${labelFilter('Korxona','companyId',state.companies.filter(c=>companyIds.has(c.id)))}${currentUser.role==='director'?labelFilter('Mas’ul xodim','assigneeId',state.users.filter(u=>peopleIds.has(u.id))):''}</div>`;
+  const incoming=scoped.filter(t=>(!todayFilters.companyId||t.companyId===todayFilters.companyId) && (currentUser.role!=='director'||!todayFilters.assigneeId||t.assigneeId===todayFilters.assigneeId) && t.isActive!==false && !isDone(t.status) && !['Bekor qilindi','Bajarilmadi'].includes(t.status));
+  const sort=(a,b)=>(worklistDeadline(a)||Infinity)-(worklistDeadline(b)||Infinity)||String(a.id).localeCompare(String(b.id));
+  const returned=incoming.filter(t=>t.status==='Qayta ishlashga qaytarildi').sort(sort);
+  const other=incoming.filter(t=>t.status!=='Qayta ishlashga qaytarildi');
+  const overdue=other.filter(t=>worklistDeadline(t)<=now).sort(sort);
+  const near=other.filter(t=>worklistDeadline(t)>now && worklistDeadline(t)<tomorrow).sort(sort);
+  const card=(title,rows)=>`<section class="ijro-worklist-card"><h4>${title}<span class="badge blue">${rows.length}</span></h4>${rows.length?`<div class="ijro-worklist-scroll">${rows.map(t=>{
+    const allow=canSelectBulkTask(t);
+    const company=byId(state.companies,t.companyId)?.name||'';
+    const assignee=byId(state.users,t.assigneeId)?.name||'';
+    const id=escapeHtml(t.id);
+    return `<div class="ijro-worklist-row">${allow?`<input class="row-check" type="checkbox" aria-label="Topshiriqni belgilash" data-task-id="${id}" onchange="toggleTaskSelection(this.dataset.taskId,this.checked,this)" ${selectedTaskIds.has(t.id)?'checked':''} ${bulkStatusBusy?'disabled':''}>`:'<span></span>'}<div><strong>${escapeHtml(t.title)}</strong><span class="soft-caption">${[company,assignee,t.deadline,getTaskTime(t)].filter(Boolean).map(escapeHtml).join(' · ')}</span></div><button class="btn secondary small" data-task-id="${id}" onclick="currentUser.role==='director'?openTaskModal(this.dataset.taskId):openEmployeeUpdate(this.dataset.taskId)">Ochish</button></div>`;
+  }).join('')}</div>`:'<div class="soft-caption">Topshiriq yo‘q.</div>'}</section>`;
+  let monitor='';
+  if(currentUser.role==='director'){
+    if(!todayMonitor.pending&&Date.now()-todayMonitor.at>=60000) setTimeout(()=>{if(currentView==='today') loadTodaySoliq();},0);
+    const s=todayMonitor.data;
+    const metric=(title,value)=>`<div class="soft-caption">${title}: <b>${Number.isFinite(Number(value))?escapeHtml(String(value)):'–'}</b></div>`;
+    monitor=`<section class="ijro-worklist-card"><h4>Soliq monitoringi <span class="soft-caption">30 kun</span></h4>${s?metric('Tekshirish kerak',s.reviewEvidenceCount30d)+metric('Moslanmagan',s.unmatched)+metric('Rad etilgan yoki muammoli',Number(s.problem||0)+Number(s.rejected||0))+metric('Kutilmoqda',s.pending):''}${todayMonitor.error?`<div class="soft-caption">${escapeHtml(todayMonitor.error)}</div>`:(!s?'<div class="soft-caption">Yuklanmoqda…</div>':'')}<div class="row-actions" style="margin-top:8px"><button class="btn secondary small" onclick="openSoliqReview()">Tekshiriladigan importlarni ochish</button><button class="btn ghost small" onclick="loadTodaySoliq(true)" ${todayMonitor.pending?'disabled':''}>Yangilash</button></div></section>`;
+  }
+  return `<div class="ijro-worklist">${filters}${taskBulkToolbar()}<div class="ijro-worklist-grid">${card('Muddati o‘tgan',overdue)}${card('Yaqin muddat · 7 kun',near)}${card('Qayta ishlashga qaytarilgan',returned)}${monitor}</div></div>`;
+}
 async function bulkDeleteSelectedTasks(){
-  const ids=[...selectedTaskIds];
+  if(currentUser?.role!=='director' || bulkStatusBusy) return;
+  const ids=[...selectedTaskIds].filter(id=>isProblemTask(byId(state.tasks,id)));
   if(!ids.length) return alert('O‘chirish uchun kamida bitta topshiriq belgilang.');
   if(!confirm(`${ids.length} ta belgilangan bajarilmagan/muammoli topshiriq o‘chirilsinmi? Bu amal asosiy bazani o‘zgartirmaydi, faqat tanlangan topshiriqlarni o‘chiradi.`)) return;
   try{
     const res=await api('/api/tasks/bulk-delete',{method:'POST',body:JSON.stringify({ids,onlyProblem:true,actorId:currentUser.id})});
-    selectedTaskIds.clear();
+    for(const id of ids) selectedTaskIds.delete(id);
     await loadData();
     render();
     alert(`O‘chirildi: ${res.deleted||0} ta${res.skipped?`, o‘tkazib yuborildi: ${res.skipped} ta`:''}`);
@@ -917,10 +1135,12 @@ function tasksTable(tasks, directorMode){
   if(status) rows = rows.filter(t=>t.status===status);
   const key = taskPageKey();
   const page = paginateRows(rows, key);
-  const problemPageIds = page.rows.filter(isProblemTask).map(t=>t.id);
-  const bulkToolbar = directorMode ? `<div class="task-bulk-toolbar"><button class="btn secondary small" onclick='toggleVisibleProblemTasks(${JSON.stringify(problemPageIds)},true)'>Joriy sahifadagi muammolilarni belgilash</button><button class="btn ghost small" onclick='toggleVisibleProblemTasks(${JSON.stringify(problemPageIds)},false)'>Joriy sahifa belgisini olib tashlash</button><button class="btn danger small" onclick="bulkDeleteSelectedTasks()">Belgilanganlarni guruhlab o‘chirish</button><button class="btn ghost small" onclick="clearTaskSelection()">Belgilarni tozalash</button><span class="bulk-counter">Belgilangan: <b id="bulkSelectedCount">${selectedTaskIds.size}</b> ta</span><span class="soft-danger-note">Faqat bajarilmagan, bekor qilingan, qaytarilgan yoki muddati o‘tgan topshiriqlar o‘chiriladi.</span></div>` : '';
-  const headerCheck = directorMode ? `<th class="task-select-cell"><input class="row-check" type="checkbox" title="Joriy sahifadagi muammolilar" onchange='toggleVisibleProblemTasks(${JSON.stringify(problemPageIds)},this.checked)'></th>` : '';
-  return `<div class="toolbar"><div class="search-box"><input id="taskSearch" placeholder="Topshiriq, korxona yoki xodim bo‘yicha qidirish..." value="${escapeHtml(listFilters.taskSearch)}" onkeydown="if(event.key==='Enter'){event.preventDefault();applyTaskSearch();}"><button class="btn secondary small" onclick="applyTaskSearch()">Qidirish</button><button class="btn ghost small" onclick="clearTaskSearch()">Tozalash</button></div><select id="statusFilter" onchange="updateTaskStatus(this.value)"><option value="">Barcha holatlar</option>${statusList.map(s=>`<option ${listFilters.taskStatus===s?'selected':''}>${s}</option>`).join('')}</select></div>${bulkToolbar}${!rows.length?'<div class="empty">Filtr bo‘yicha topshiriq topilmadi.</div>':`<div class="table-wrap"><table id="tasksTable"><thead><tr>${headerCheck}<th>Korxona</th><th>Topshiriq</th><th>Xodim</th><th>Muddat</th><th>Holat</th><th>Izoh</th><th>Amal</th></tr></thead><tbody>${page.rows.map(t=>{const c=byId(state.companies,t.companyId)||{}; const u=byId(state.users,t.assigneeId)||{}; const overdue=isOverdue(t); const problem=isProblemTask(t); const selectCell=directorMode?`<td class="task-select-cell"><input class="row-check" type="checkbox" ${selectedTaskIds.has(t.id)?'checked':''} ${problem?'':'disabled title="Faqat muammoli/bajarilmagan topshiriq"'} onchange="toggleTaskSelection('${t.id}',this.checked)"></td>`:''; return `<tr class="${cardToneClass(t)} ${problem?'task-row-problem':''}" data-status="${escapeHtml(t.status)}" data-search="${escapeHtml((c.name+' '+t.title+' '+u.name).toLowerCase())}">${selectCell}<td><b>${escapeHtml(c.name||'-')}</b></td><td>${t.isQuick?'<span class="badge red">Tezkor</span><br>':''}${escapeHtml(t.title)}<br><span class="soft-caption">${escapeHtml(t.type)} · ${escapeHtml(t.priority)}</span></td><td>${escapeHtml(u.name||'-')}</td><td>${deadlineWithCountdown(t)} ${overdue?'<br><span class="badge red">Muddati o‘tgan</span>':''}</td><td><span class="badge ${badgeClass(t.status,t)}">${overdue?'Kechikkan':escapeHtml(t.status)}</span>${!t.isActive?'<br><span class="badge red">To‘xtatilgan</span>':''}</td><td>${escapeHtml(t.employeeNote || stripTaskTimeMarker(t.description) || '-')}${delayReasonHtml(t)}</td><td>${taskActions(t,directorMode)}</td></tr>`;}).join('')}</tbody></table></div>${paginationHtml(page,key)}`}`;
+  const selectableIds=page.rows.filter(canSelectBulkTask).map(t=>t.id);
+  const problemPageIds=page.rows.filter(t=>canSelectBulkTask(t)&&isProblemTask(t)).map(t=>t.id);
+  const bulkToolbar=taskBulkToolbar(directorMode,problemPageIds);
+  const hasBulk=['director','employee'].includes(currentUser.role);
+  const headerCheck=hasBulk ? `<th class="task-select-cell"><input class="row-check" type="checkbox" aria-label="Joriy sahifadagi topshiriqlarni belgilash" data-bulk-page="${escapeHtml(JSON.stringify(selectableIds))}" onchange="toggleVisibleProblemTasks(JSON.parse(this.dataset.bulkPage),this.checked)" ${bulkStatusBusy||!selectableIds.length?'disabled':''} ${selectableIds.length&&selectableIds.every(id=>selectedTaskIds.has(id))?'checked':''}></th>` : '';
+  return `<div class="toolbar"><div class="search-box"><input id="taskSearch" placeholder="Topshiriq, korxona yoki xodim bo‘yicha qidirish..." value="${escapeHtml(listFilters.taskSearch)}" onkeydown="if(event.key==='Enter'){event.preventDefault();applyTaskSearch();}"><button class="btn secondary small" onclick="applyTaskSearch()">Qidirish</button><button class="btn ghost small" onclick="clearTaskSearch()">Tozalash</button></div><select id="statusFilter" onchange="updateTaskStatus(this.value)"><option value="">Barcha holatlar</option>${statusList.map(s=>`<option ${listFilters.taskStatus===s?'selected':''}>${s}</option>`).join('')}</select></div>${bulkToolbar}${!rows.length?'<div class="empty">Filtr bo‘yicha topshiriq topilmadi.</div>':`<div class="table-wrap"><table id="tasksTable"><thead><tr>${headerCheck}<th>Korxona</th><th>Topshiriq</th><th>Xodim</th><th>Muddat</th><th>Holat</th><th>Izoh</th><th>Amal</th></tr></thead><tbody>${page.rows.map(t=>{const c=byId(state.companies,t.companyId)||{}; const u=byId(state.users,t.assigneeId)||{}; const overdue=isOverdue(t); const problem=isProblemTask(t); const selectCell=hasBulk?`<td class="task-select-cell"><input class="row-check" type="checkbox" aria-label="Topshiriqni belgilash" data-task-id="${escapeHtml(t.id)}" ${selectedTaskIds.has(t.id)?'checked':''} ${bulkStatusBusy||!canSelectBulkTask(t)?'disabled':''} onchange="toggleTaskSelection(this.dataset.taskId,this.checked,this)"></td>`:''; return `<tr class="${cardToneClass(t)} ${problem?'task-row-problem':''}" data-status="${escapeHtml(t.status)}" data-search="${escapeHtml((c.name+' '+t.title+' '+u.name).toLowerCase())}">${selectCell}<td><b>${escapeHtml(c.name||'-')}</b></td><td>${t.isQuick?'<span class="badge red">Tezkor</span><br>':''}${escapeHtml(t.title)}<br><span class="soft-caption">${escapeHtml(t.type)} · ${escapeHtml(t.priority)}</span></td><td>${escapeHtml(u.name||'-')}</td><td>${deadlineWithCountdown(t)} ${overdue?'<br><span class="badge red">Muddati o‘tgan</span>':''}</td><td><span class="badge ${badgeClass(t.status,t)}">${overdue?'Kechikkan':escapeHtml(t.status)}</span>${!t.isActive?'<br><span class="badge red">To‘xtatilgan</span>':''}</td><td>${escapeHtml(t.employeeNote || stripTaskTimeMarker(t.description) || '-')}${delayReasonHtml(t)}</td><td>${taskActions(t,directorMode)}</td></tr>`;}).join('')}</tbody></table></div>${paginationHtml(page,key)}`}`;
 }
 
 async function quickSetTaskStatus(id, status, note=''){
@@ -987,7 +1207,14 @@ function reportsView(){
   return `<div class="hint" style="margin-top:0;margin-bottom:14px">Hisobotlar korxona, xodim, status, muddat, tezkorlik va kechikish bo‘yicha filtrlanadi. Excel/PDF eksport joriy filtr bilan ishlaydi.</div><div class="toolbar"><button class="btn" onclick="exportReportsExcel()">Excel</button><button class="btn secondary" onclick="exportReportsCsv()">CSV</button><button class="btn secondary" onclick="exportReportsPdf()">PDF / Print</button></div>${analyticsSection(filtered)}<div class="toolbar" style="align-items:flex-end"><div><label>Korxona</label><select id="r_company" onchange="renderReportResults()"><option value="">Barcha</option>${state.companies.map(c=>`<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('')}</select></div><div><label>Xodim</label><select id="r_assignee" onchange="renderReportResults()"><option value="">Barcha</option>${state.users.filter(u=>u.role==='employee').map(u=>`<option value="${u.id}">${escapeHtml(u.name)}</option>`).join('')}</select></div><div><label>Status</label><select id="r_status" onchange="renderReportResults()"><option value="">Barcha</option>${statusList.map(s=>`<option>${s}</option>`).join('')}</select></div><div><label>Muddatdan</label><input id="r_from" type="date" onchange="renderReportResults()"></div><div><label>Muddatgacha</label><input id="r_to" type="date" onchange="renderReportResults()"></div><div><label>Kechikkan</label><select id="r_overdue" onchange="renderReportResults()"><option value="">Hammasi</option><option value="true">Faqat kechikkan</option></select></div><div><label>Tezkor</label><select id="r_quick" onchange="renderReportResults()"><option value="">Hammasi</option><option value="true">Faqat tezkor</option><option value="false">Oddiy topshiriqlar</option></select></div></div><div id="reportOutput">${reportOutputHtml(filtered)}</div>`;
 }
 function exportReportsCsv(){ const p=reportFilterParams(); const qs=new URLSearchParams(); Object.entries(p).forEach(([k,v])=>{ if(v) qs.set(k,v); }); window.open(API_BASE + '/api/reports/tasks.csv?' + qs.toString(), '_blank'); }
-function exportReportsExcel(){ const p=reportFilterParams(); const qs=new URLSearchParams(); Object.entries(p).forEach(([k,v])=>{ if(v) qs.set(k,v); }); window.open(API_BASE + '/api/reports/tasks.xls?' + qs.toString(), '_blank'); }
+function exportReportsExcel(){
+  const rows=[['STIR','Korxona','Topshiriq','Turi','Muhimlik','Mas’ul','Muddat','Holat','Kechikkan','Tezkor','Izoh']];
+  for(const t of getReportFilteredTasks()){
+    const c=byId(state.companies,t.companyId)||{}, u=byId(state.users,t.assigneeId)||{};
+    rows.push([String(c.tin||''),c.name||'',t.title||'',t.type||'',t.priority||'',u.name||'',t.deadline||'',t.status||'',isOverdue(t)?'Ha':'Yo‘q',t.isQuick?'Ha':'Yo‘q',stripControlTechnicalMarkers(t.description||'')]);
+  }
+  return downloadIjroWorkbook('ijro_nazorati_topshiriqlar.xlsx','Topshiriqlar',rows,[16,36,42,25,16,27,16,26,15,15,42]);
+}
 function exportReportsPdf(){ const p=reportFilterParams(); const qs=new URLSearchParams(); Object.entries(p).forEach(([k,v])=>{ if(v) qs.set(k,v); }); window.open(API_BASE + '/api/reports/tasks.print?' + qs.toString(), '_blank'); }
 
 function formatFileSize(bytes){
@@ -1513,7 +1740,7 @@ function monitorEventName(r){
 function monitorEventPeriod(r){
   const control=String(r.control_month||'');
   if(String(r.event_type||'')==='tax_payment') {
-    return `<b>${escapeHtml(control||r.payment_date||'-')}</b>${r.payment_date?`<div class="muted">To‘lov: ${escapeHtml(r.payment_date)}</div>`:''}`;
+    return `<b>${escapeHtml(control||'-')}</b>${r.payment_date?`<div class="muted">To‘lov: ${escapeHtml(r.payment_date)}</div>`:''}${r.report_period?`<div class="muted">Hisobot davri: ${escapeHtml(r.report_period)}</div>`:''}`;
   }
   const report=String(r.report_period||'');
   if(report && control && report!==control) return `<b>${escapeHtml(control)}</b><div class="muted">Hisobot davri: ${escapeHtml(report)}</div>`;
@@ -1529,22 +1756,30 @@ function monitorEvidence(r){
 }
 soliqMonitoringView = function(){
   const s=soliqMonitorCache.summary;
-  if(!s){ setTimeout(loadSoliqMonitoringData,0); return `<div class="monitor-hero"><span class="stage-pill">Stage 8.4.3 · Render Standalone</span><h3>Hisobot + soliq to‘lovlarini avtomatik nazorat</h3><p>Soliq Monitor Direct API → STIR → mapping → Nazorat jadvali → AUTO tasdiqlash.</p></div><div class="empty">${soliqMonitorCache.error?escapeHtml(soliqMonitorCache.error):'Ma’lumotlar yuklanmoqda...'}</div>`; }
-  const cards=[['30 kunda jami',s.total||0],['Direct API qabul qilindi',s.directApiCount30d||0],['Hisobot o‘z vaqtida',s.accepted_on_time||0],['Soliq to‘langan',s.paid||0],['Muammoli / rad', (s.problem||0)+(s.rejected||0)],['Mos topilmagan',s.unmatched||0]].map(([l,v])=>`<div class="monitor-card"><span>${l}</span><b>${v}</b></div>`).join('');
+  if(!s){ if(!soliqMonitorCache.loading && !soliqMonitorCache.error) setTimeout(loadSoliqMonitoringData,0); return `<div class="monitor-hero"><span class="stage-pill">8.5.0 · Ijro nazorati</span><h3>Hisobot + soliq to‘lovlarini avtomatik nazorat</h3><p>Soliq Monitor Direct API → STIR → mapping → Nazorat jadvali → AUTO tasdiqlash.</p></div><div class="empty">${soliqMonitorCache.error?escapeHtml(soliqMonitorCache.error)+' <button class="btn ghost small" onclick="loadSoliqMonitoringData(true)">Qayta urinish</button>':'Ma’lumotlar yuklanmoqda...'}</div>`; }
+  const cards=[['30 kunda jami',s.total||0],['Direct API qabul qilindi',s.directApiCount30d||0],['Hisobot o‘z vaqtida',s.accepted_on_time||0],['Bank to‘lovi qayd etilgan',s.paid||0],['Muammoli / rad', (s.problem||0)+(s.rejected||0)],['Mos topilmagan',s.unmatched||0]].map(([l,v])=>`<div class="monitor-card"><span>${l}</span><b>${v}</b></div>`).join('');
   const directState=s.lastDirectAt
-    ? `<div class="hint monitor-direct-ok"><b>✅ Direct API ishlayapti.</b> Oxirgi qabul: ${escapeHtml(formatDateTime(s.lastDirectAt)||s.lastDirectAt)} · STIR: ${escapeHtml(s.lastDirectTin||'-')} · Amal: ${escapeHtml(monitorActionText(s.lastDirectAction))}${s.lastDirectError?`<br><span class="muted">${escapeHtml(s.lastDirectError)}</span>`:''}</div>`
+    ? `<div class="hint monitor-direct-ok"><b>Direct API oxirgi qabul qilgan yozuv.</b> Oxirgi qabul: ${escapeHtml(formatDateTime(s.lastDirectAt)||s.lastDirectAt)} · STIR: ${escapeHtml(s.lastDirectTin||'-')} · Amal: ${escapeHtml(soliqReviewActionLabel(s.lastDirectAction))}${s.lastHandledEvidenceAt?`<br><span>Oxirgi qayta ishlangan yozuv: ${escapeHtml(formatDateTime(s.lastHandledEvidenceAt))}</span>`:''}${s.lastDirectError?`<br><span class="muted">${escapeHtml(s.lastDirectError)}</span>`:''}</div>`
     : `<div class="hint" style="border-color:#f59e0b!important"><b>⚠ Direct API’dan hali birorta event kelmagan.</b> Soliq Monitor’da “KPI Direct Sync’ni yoqish” belgisi yoqilganini tekshiring, so‘ng monitoringni qayta ishga tushiring. “Ulanishni tekshirish” faqat serverga aloqa borligini tekshiradi.</div>`;
-  const rows=(soliqMonitorCache.imports||[]).map(r=>`<tr><td>${escapeHtml(formatDateTime(r.created_at)||'-')}<br>${monitorEventTypeBadge(r)}</td><td><b>${escapeHtml(r.company_name_raw||'')}</b><br><span class="muted monitor-code">${escapeHtml(r.company_tin||'')}</span></td><td>${monitorEventName(r)}${monitorEvidence(r)}</td><td>${monitorEventPeriod(r)}</td><td>${monitorStatusBadge(r.status_group)}</td><td>${escapeHtml(r.matched_control_item_name||'-')}</td><td>${r.matched_task_id?`<button class="btn secondary small" onclick="openTaskModal('${r.matched_task_id}')">Topshiriq</button>`:'-'}</td><td><span class="monitor-badge ${String(r.auto_action||'').includes('auto_')?'auto':'unknown'}">${escapeHtml(monitorActionText(r.auto_action))}</span>${r.error_message?`<div class="muted" style="margin-top:5px">${escapeHtml(r.error_message)}</div>`:''}</td><td><button class="btn ghost small" onclick="reprocessSoliqImport('${r.id}')">Qayta ishlash</button></td></tr>`).join('');
-  return `<div class="monitor-hero"><span class="stage-pill">Stage 8.4.3 · Render Standalone</span><h3>Soliq Monitor → Ijro Nazorati Direct Sync</h3><p>Nazorat oyi hisobotning qaysi davr uchun ekaniga emas, real topshirilgan/to‘langan sanaga qarab belgilanadi: Avgust hisoboti Sentabrda topshirilsa — Sentabr jadvalida ko‘rinadi. Har bir hisobot/to‘lov holati Direct API va Telegramda faqat bir marta uzatiladi. 46 + 36 kabi kombinatsiyalar to‘liq bo‘lgandagina katak avtomatik “Tasdiqlandi” bo‘ladi.</p><div class="monitor-toolbar"><button class="btn" onclick="openSoliqManualImport()">+ Telegram matnini test/import</button><button class="btn secondary" onclick="openSoliqMappings()">📄 Hisobot mappinglari</button><button class="btn secondary" onclick="openTaxMappings()">💳 Soliq kodlari</button><button class="btn secondary" onclick="syncAcceptedSoliqMonitoring()">✓ Qabul qilingan hisobotlarni qayta sinxronlash</button><button class="btn ghost" onclick="loadSoliqMonitoringData(true)">Yangilash</button></div></div>${directState}<div class="monitor-grid">${cards}</div><div class="panel"><div class="panel-head"><h3>Yagona import jurnali</h3><span class="soft-caption">Direct API + Telegram fallback · AUTO status: ${escapeHtml(s.autoStatus||'-')}</span></div><div class="panel-body"><div class="monitor-journal"><table><thead><tr><th>Vaqt / manba</th><th>Korxona / STIR</th><th>Hisobot yoki soliq</th><th>Nazorat oyi</th><th>Tashqi holat</th><th>Nazorat bandi</th><th>Topshiriq</th><th>Avto amal</th><th>Amal</th></tr></thead><tbody>${rows||'<tr><td colspan="9"><div class="empty">Importlar hali yo‘q.</div></td></tr>'}</tbody></table></div></div></div>`;
+  const coverageNote=s.sourcePollStatus==='not_observed'?'<p class="soft-caption">Soliq manbasi oxirgi marta qachon tekshirilgani bu tizimda tasdiqlanmagan.</p>':'';
+  const query=soliqReviewQuery(), f=soliqReviewFilters;
+  if(f.query!==query && !f.pending && !f.error) setTimeout(()=>{if(currentView==='soliq-monitor') refreshSoliqReviewRows();},0);
+  const imports=f.query===query?(soliqMonitorCache.imports||[]):[];
+  const dateFilter=(key,title)=>`<label>${title} <input type="month" aria-label="${title}" data-filter-key="${key}" value="${escapeHtml(f[key])}" onchange="setSoliqReviewPeriod(this.dataset.filterKey,this.value)"></label>`;
+  const journalFilters=`<div class="ijro-worklist-filters" style="margin-bottom:10px"><label><span><input type="checkbox" ${soliqReviewOnly?'checked':''} onchange="setSoliqReviewOnly(this.checked)"> Faqat tekshiriladiganlar</span></label>${dateFilter('controlMonth','Nazorat oyi')}${dateFilter('reportPeriod','Hisobot davri')}<span class="soft-caption">${f.pending?'Yuklanmoqda…':f.error?escapeHtml(f.error):imports.length+' ta yuklangan yozuv (ko‘pi bilan 500)'}</span>${f.error?`<button class="btn ghost small" onclick="refreshSoliqReviewRows(true)">Qayta urinish</button>`:''}</div>`;
+  const visible=soliqReviewOnly?imports.filter(soliqImportNeedsReview):imports;
+  const rows=visible.map(r=>`<tr><td>${escapeHtml(formatDateTime(r.created_at)||'-')}<br>${monitorEventTypeBadge(r)}</td><td><b>${escapeHtml(r.company_name_raw||'')}</b><br><span class="muted monitor-code">${escapeHtml(r.company_tin||'')}</span></td><td>${monitorEventName(r)}${monitorEvidence(r)}</td><td>${monitorEventPeriod(r)}</td><td>${monitorStatusBadge(r.status_group)}</td><td>${escapeHtml(r.matched_control_item_name||'-')}</td><td>${r.matched_task_id?`<button class="btn secondary small" onclick="openTaskModal('${r.matched_task_id}')">Topshiriq</button>`:'-'}</td><td><span class="monitor-badge ${String(r.auto_action||'').includes('auto_')?'auto':'unknown'}">${escapeHtml(soliqReviewActionLabel(r.auto_action))}</span>${r.error_message?`<div class="muted" style="margin-top:5px">${escapeHtml(r.error_message)}</div>`:''}</td><td><button class="btn ghost small" onclick="reprocessSoliqImport('${r.id}')">Qayta ishlash</button></td></tr>`).join('');
+  return `<div class="monitor-hero"><span class="stage-pill">8.5.0 · Ijro nazorati</span><h3>Soliq Monitor → Ijro Nazorati Direct Sync</h3><p>Nazorat oyi hisobotning qaysi davr uchun ekaniga emas, real topshirilgan/to‘langan sanaga qarab belgilanadi: Avgust hisoboti Sentabrda topshirilsa — Sentabr jadvalida ko‘rinadi. Noaniq yoki moslanmagan yozuvlar tekshiriladi. Bank to‘lovni bajargani qarzdorlik to‘liq yopilganini anglatmaydi.</p><div class="monitor-toolbar"><button class="btn" onclick="openSoliqManualImport()">+ Telegram matnini test/import</button><button class="btn secondary" onclick="openSoliqMappings()">📄 Hisobot mappinglari</button><button class="btn secondary" onclick="openTaxMappings()">💳 Soliq kodlari</button><button class="btn secondary" onclick="syncAcceptedSoliqMonitoring()">✓ Qabul qilingan hisobotlarni qayta sinxronlash</button><button class="btn ghost" onclick="loadSoliqMonitoringData(true)">Yangilash</button></div></div>${directState}${coverageNote}<div class="monitor-grid">${cards}</div><div class="panel"><div class="panel-head"><h3>Yagona import jurnali</h3><span class="soft-caption">Direct API + Telegram fallback · AUTO status: ${escapeHtml(s.autoStatus||'-')}</span></div><div class="panel-body">${journalFilters}<div class="monitor-journal"><table><thead><tr><th>Vaqt / manba</th><th>Korxona / STIR</th><th>Hisobot yoki soliq</th><th>Nazorat oyi</th><th>Tashqi holat</th><th>Nazorat bandi</th><th>Topshiriq</th><th>Avto amal</th><th>Amal</th></tr></thead><tbody>${rows||'<tr><td colspan="9"><div class="empty">Ko‘rsatiladigan import yo‘q.</div></td></tr>'}</tbody></table></div></div></div>`;
 };
 loadSoliqMonitoringData = async function(force=false){
   if(soliqMonitorCache.loading&&!force) return;
   soliqMonitorCache.loading=true; soliqMonitorCache.error='';
   try{
-    const [s,i,m,tm]=await Promise.all([
-      api('/api/soliq-monitor/summary'), api('/api/soliq-monitor/imports?limit=500'), api('/api/soliq-monitor/mappings'), api('/api/soliq-monitor/tax-mappings')
+    const [s,m,tm]=await Promise.all([
+      api('/api/soliq-monitor/summary'), api('/api/soliq-monitor/mappings'), api('/api/soliq-monitor/tax-mappings')
     ]);
-    soliqMonitorCache.summary=s.data||{}; soliqMonitorCache.imports=i.data||[]; soliqMonitorCache.mappings=m.data||[]; soliqMonitorCache.taxMappings=tm.data||[];
+    soliqMonitorCache.summary=s.data||{}; soliqMonitorCache.mappings=m.data||[]; soliqMonitorCache.taxMappings=tm.data||[];
+    await refreshSoliqReviewRows(true);
   }catch(err){ soliqMonitorCache.error=err.message; }
   finally{ soliqMonitorCache.loading=false; if(currentView==='soliq-monitor') render(); }
 };
@@ -1555,7 +1790,7 @@ function taxMappingRowHtml(m={}){
 async function openTaxMappings(){
   try{
     if(!soliqMonitorCache.taxMappings.length){const r=await api('/api/soliq-monitor/tax-mappings');soliqMonitorCache.taxMappings=r.data||[];}
-    showModal('Soliq to‘lov kodlari → Nazorat bandlari',`<div class="hint" style="margin-top:0">Masalan 46 va 36 bir xil bandga bog‘lanadi va required_codes=46,36 bo‘lsa, ikkala to‘lov bank tomonidan to‘langandagina Nazorat jadvali AUTO tasdiqlanadi.</div><div class="tax-map-head"><span>Kod</span><span>Soliq nomi</span><span>Nazorat bandi</span><span>Guruh</span><span>Majburiy kodlar</span><span>Prioritet</span><span></span></div><div id="taxMappingRows">${(soliqMonitorCache.taxMappings||[]).map(taxMappingRowHtml).join('')}</div><div class="actions"><button class="btn secondary" onclick="addTaxMappingRow()">+ Soliq kodi</button><button class="btn ghost" onclick="closeModal()">Yopish</button><button class="btn" onclick="saveTaxMappings()">Saqlash</button></div>`);
+    showModal('Soliq to‘lov kodlari → Nazorat bandlari',`<div class="hint" style="margin-top:0">Masalan 46 va 36 bir xil bandga bog‘lanadi va required_codes=46,36 bo‘lsa, ikkala bank to‘lovi nazoratga bog‘lanadi. Majburiyat to‘liq qoplanganini alohida dalil bilan tekshiring.</div><div class="tax-map-head"><span>Kod</span><span>Soliq nomi</span><span>Nazorat bandi</span><span>Guruh</span><span>Majburiy kodlar</span><span>Prioritet</span><span></span></div><div id="taxMappingRows">${(soliqMonitorCache.taxMappings||[]).map(taxMappingRowHtml).join('')}</div><div class="actions"><button class="btn secondary" onclick="addTaxMappingRow()">+ Soliq kodi</button><button class="btn ghost" onclick="closeModal()">Yopish</button><button class="btn" onclick="saveTaxMappings()">Saqlash</button></div>`);
   }catch(err){alert(err.message);}
 }
 function addTaxMappingRow(){$('taxMappingRows')?.insertAdjacentHTML('beforeend',taxMappingRowHtml({priority:100}));}

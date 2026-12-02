@@ -1,11 +1,12 @@
 {
   "name": "all-finance-ijro-nazorati",
-  "version": "8.4.3",
+  "version": "8.5.0",
   "type": "module",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.4",
@@ -16,5 +17,8 @@
     "multer": "^1.4.5-lts.1",
     "compression": "^1.7.4"
   },
-  "description": "ALL FINANCE KPI / Ijro Nazorati Stage 8.4.3 — Render Standalone with Unified Soliq Integration."
+  "description": "ALL FINANCE Ijro Nazorati: worklist, bulk task status, XLSX and Soliq evidence review.",
+  "engines": {
+    "node": ">=22 <25"
+  }
 }

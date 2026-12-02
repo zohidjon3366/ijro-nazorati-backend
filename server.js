@@ -8,6 +8,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import { createHash } from 'crypto';
+import { makeReminderDelivery, isExistingReminder } from './lib/reminder-delivery.mjs';
+import { readEvidenceTime, validMonth, reconcileEvidenceStatus, uniqueAtBestRank, serialByKey, evidenceDigest, shouldRetryImport, bankEvidenceAction } from './soliq-evidence.js';
 
 const app = express();
 app.set('etag', 'weak');
@@ -15,6 +17,7 @@ app.use(compression({ threshold: Number(process.env.COMPRESSION_THRESHOLD_BYTES 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_HTML_PATH = path.join(__dirname, 'public', 'ijro-nazorati.html');
+const APP_STAGE = '8.5.0-render-standalone';
 app.use(cors({
   origin: process.env.ALLOWED_ORIGIN || '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
@@ -27,7 +30,7 @@ app.use(express.json({ limit: '5mb' }));
 function serveIjroApp(req, res) {
   const seconds = Math.max(0, Number(process.env.APP_HTML_CACHE_SECONDS || 60));
   res.setHeader('Cache-Control', seconds ? `public, max-age=${seconds}, stale-while-revalidate=300` : 'no-cache');
-  res.setHeader('X-Ijro-Stage', '8.4.3-render-standalone');
+  res.setHeader('X-Ijro-Stage', APP_STAGE);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'same-origin');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -36,6 +39,7 @@ function serveIjroApp(req, res) {
 }
 app.get(['/', '/app', '/app/', '/ijro', '/ijro/'], serveIjroApp);
 app.get('/favicon.ico', (_, res) => res.status(204).end());
+app.get('/modules/export-xlsx.mjs', (_, res) => res.type('text/javascript').sendFile(path.join(__dirname, 'public', 'modules', 'export-xlsx.mjs')));
 
 
 const upload = multer({
@@ -84,7 +88,6 @@ const SOLIQ_MONITOR_NOTIFY_CUSTOMER = envBoolEarly(process.env.SOLIQ_MONITOR_NOT
 // Hotfix 2: qabul qilingan tashqi hisobot Nazorat jadvalini fakt bo'yicha tasdiqlaydi.
 // sent_month = hisobot qaysi oy uchun ekanidan qat'i nazar, real jo'natilgan oy Nazorat jadvali oyi hisoblanadi.
 const SOLIQ_MONITOR_CONTROL_MONTH_MODE = 'execution_month'; // fixed business rule: submitted/paid month
-const SOLIQ_MONITOR_CONTROL_TIMEZONE = String(process.env.SOLIQ_MONITOR_CONTROL_TIMEZONE || TELEGRAM_TIMEZONE || 'Asia/Tashkent').trim();
 const SOLIQ_MONITOR_ACCEPTED_SYNC_ANY_ASSIGNEE = envBoolEarly(process.env.SOLIQ_MONITOR_ACCEPTED_SYNC_ANY_ASSIGNEE, true);
 const SOLIQ_MONITOR_IMPORT_SECRET = String(process.env.SOLIQ_MONITOR_IMPORT_SECRET || '').trim();
 
@@ -524,7 +527,10 @@ async function fetchAllRows(table, select = '*', options = {}) {
     let query = supabase.from(table).select(select);
     const filters = Array.isArray(options.eq) ? options.eq : [];
     for (const [column, value] of filters) query = query.eq(column, value);
+    for (const [column, value] of options.gte || []) query = query.gte(column, value);
+    for (const [column, value] of options.lte || []) query = query.lte(column, value);
     if (options.order) query = query.order(options.order.column, { ascending: options.order.ascending !== false });
+    if (options.stableId) query = query.order('id', { ascending: false });
     query = query.range(from, from + pageSize - 1);
     const { data, error } = await query;
     if (error) throw error;
@@ -1139,11 +1145,23 @@ async function ensureTaskExists(taskId) {
 
 function handleError(res, err) {
   console.error(err);
-  const status = err.status || err.code === '23505' ? 409 : 500;
+  const status = Number.isInteger(err.status) && err.status>=400 && err.status<600 ? err.status : err.code === '23505' ? 409 : 500;
   return res.status(status).json({ ok: false, error: err.message || 'Server xatosi', details: err.details || null });
 }
 
-app.get('/health', (_, res) => res.json({ ok: true, stage: '8.4.3-render-standalone', mode: 'render-standalone', supabase: !!supabase, time: new Date().toISOString() }));
+app.get('/health', (_, res) => res.json({ ok: true, stage: APP_STAGE, mode: 'render-standalone', supabase: !!supabase, time: new Date().toISOString() }));
+
+app.get('/ready', async (_, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    ensureDb();
+    const result = await supabase.from('app_users').select('id', { head: true }).limit(1).abortSignal(AbortSignal.timeout(4000));
+    if (result.error) throw result.error;
+    return res.json({ ok: true, database: 'available' });
+  } catch {
+    return res.status(503).json({ ok: false, database: 'unavailable' });
+  }
+});
 
 app.get('/api/performance', async (req, res) => {
   try {
@@ -2054,22 +2072,26 @@ function taskDeadlineTextServer(task) {
 }
 async function getReportRowsFromDb(q = {}) {
   ensureDb();
+  const eq = [], gte = [], lte = [];
+  for (const [key, column] of [['companyId','company_id'],['assigneeId','assignee_id'],['status','status']]) {
+    if (typeof q[key] === 'string' && q[key]) eq.push([column, q[key]]);
+  }
+  if (q.quick === 'true' || q.quick === 'false') {
+    // Older rows may have null is_quick; keep the legacy false/null behavior below.
+    if (q.quick === 'true') eq.push(['is_quick', true]);
+  }
+  if (typeof q.dateFrom === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(q.dateFrom)) gte.push(['deadline',q.dateFrom]);
+  if (typeof q.dateTo === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(q.dateTo)) lte.push(['deadline',q.dateTo]);
   const [tasksRes, companiesRes, usersRes] = await Promise.all([
-    fetchAllRowsResult('tasks', '*', { order: { column: 'created_at', ascending: false } }),
-    fetchAllRowsResult('companies', '*'),
-    fetchAllRowsResult('app_users', '*')
+    fetchAllRowsResult('tasks', '*', { eq, gte, lte, order:{column:'created_at',ascending:false}, stableId:true }),
+    fetchAllRowsResult('companies', 'id,tin,name'),
+    fetchAllRowsResult('app_users', 'id,full_name')
   ]);
   for (const r of [tasksRes, companiesRes, usersRes]) if (r.error) throw r.error;
   const companies = new Map((companiesRes.data || []).map(c => [c.id, c]));
   const users = new Map((usersRes.data || []).map(u => [u.id, u]));
   let tasks = tasksRes.data || [];
-  if (q.companyId) tasks = tasks.filter(t => t.company_id === q.companyId);
-  if (q.assigneeId) tasks = tasks.filter(t => t.assignee_id === q.assigneeId);
-  if (q.status) tasks = tasks.filter(t => t.status === q.status);
-  if (q.quick === 'true') tasks = tasks.filter(t => !!t.is_quick);
-  if (q.quick === 'false') tasks = tasks.filter(t => !t.is_quick);
-  if (q.dateFrom) tasks = tasks.filter(t => t.deadline && t.deadline >= q.dateFrom);
-  if (q.dateTo) tasks = tasks.filter(t => t.deadline && t.deadline <= q.dateTo);
+  if (q.quick === 'false') tasks = tasks.filter(t=>!t.is_quick);
   if (q.overdue === 'true') tasks = tasks.filter(isTaskOverdueServer);
   return { tasks, companies, users };
 }
@@ -2141,6 +2163,18 @@ app.get('/api/reports/tasks.xls', async (req, res) => {
 });
 
 const reminderSentKeys = new Map();
+const REMINDER_PERSISTENT_DEDUPE = envBoolEarly(process.env.REMINDER_PERSISTENT_DEDUPE, false);
+const dispatchReminder = makeReminderDelivery({
+  send: sendTelegramMessage,
+  warn: (reason, id) => console.warn(reason, id.slice(0,12)),
+  reserve: REMINDER_PERSISTENT_DEDUPE ? async id => {
+    const { error } = await supabase.storage.from(ATTACHMENTS_BUCKET)
+      .upload(`reminder-delivery/v1/${id}.json`, Buffer.from('{}'), { contentType:'application/json', upsert:false });
+    if (isExistingReminder(error)) return false;
+    if (error) throw error;
+    return true;
+  } : null
+});
 const REMINDER_MODE = (process.env.REMINDER_MODE || 'scheduled').toLowerCase();
 const REMINDER_TIMEZONE = process.env.REMINDER_TIMEZONE || 'Asia/Tashkent';
 const REMINDER_SCHEDULE_WINDOW_MINUTES = Math.max(1, Number(process.env.REMINDER_SCHEDULE_WINDOW_MINUTES || 3));
@@ -2229,12 +2263,11 @@ function digestTextForTime(scheduleTime, tasks, companies) {
   }
   return [`📌 Ijro nazorati digest`, '', `Bugungi topshiriqlar: ${todayTasks.length} ta`, `Bajarilmagan: ${notDoneToday.length} ta`, `Kechikkan: ${overdue.length} ta`, `Tasdiqlash kutayotgan: ${review.length} ta`, '', topTaskLines(notDoneToday.concat(overdue), companies, 5)].join('\n');
 }
-async function sendToActiveDirectors(text) {
+async function sendToActiveDirectors(text, key) {
   const directorsRes = await supabase.from('app_users').select('*').eq('role', 'director').eq('is_active', true).not('telegram_chat_id', 'is', null);
   if (directorsRes.error) throw directorsRes.error;
   const targets = [...new Set((directorsRes.data || []).map(d => d.telegram_chat_id).filter(Boolean))];
-  await Promise.all(targets.map(chatId => sendTelegramMessage(chatId, text).catch(err => console.warn('Digest telegram failed:', err.message))));
-  return targets.length;
+  return dispatchReminder(key, targets, text);
 }
 async function checkAndSendScheduledDigest() {
   if (process.env.TELEGRAM_REMINDERS_ENABLED === 'false') return { sent: 0, skipped: true };
@@ -2253,7 +2286,7 @@ async function checkAndSendScheduledDigest() {
   for (const r of [tasksRes, companiesRes]) if (r.error) throw r.error;
   const companies = new Map((companiesRes.data || []).map(c => [c.id, c]));
   const text = digestTextForTime(matched.hm, tasksRes.data || [], companies);
-  const sent = await sendToActiveDirectors(text);
+  const sent = await sendToActiveDirectors(text, cacheKey);
   reminderSentKeys.set(cacheKey, Date.now());
   if (WEEKLY_DIGEST_ENABLED) await checkAndSendWeeklyDigest(tasksRes.data || [], companies).catch(err => console.warn('Weekly digest failed:', err.message));
   return { sent, mode: 'scheduled', scheduleTime: matched.hm };
@@ -2279,7 +2312,7 @@ async function checkAndSendWeeklyDigest(preloadedTasks = null, preloadedCompanie
   const overdue = tasks.filter(isTaskOverdueServer).length;
   const returned = tasks.filter(t => t.status === 'Qayta ishlashga qaytarildi').length;
   const text = [`📊 Haftalik ijro hisoboti`, '', `Jami topshiriqlar: ${tasks.length} ta`, `Bajarilgan: ${done} ta`, `Kechikkan: ${overdue} ta`, `Qaytarilgan: ${returned} ta`, '', `Eng muhim topshiriqlar:`, topTaskLines(tasks.filter(taskNotFinalServer).sort((a,b)=>String(taskDeadlineTextServer(a)).localeCompare(String(taskDeadlineTextServer(b)))), companies, 5)].join('\n');
-  const sent = await sendToActiveDirectors(text);
+  const sent = await sendToActiveDirectors(text, cacheKey);
   reminderSentKeys.set(cacheKey, Date.now());
   return { sent, mode: 'weekly' };
 }
@@ -2300,7 +2333,7 @@ async function checkAndSendThresholdReminders() {
   for (const task of tasksRes.data || []) {
     const level = reminderLevelForTask(task);
     if (!level) continue;
-    const cacheKey = `${task.id}|${level.key}|${task.deadline}|${extractTaskTimeServer(task)}|${task.updated_at || ''}`;
+    const cacheKey = `${task.id}|${level.key}|${task.deadline}|${extractTaskTimeServer(task)}`;
     if (reminderSentKeys.has(cacheKey)) continue;
     const company = companies.get(task.company_id) || {};
     const assignee = users.get(task.assignee_id) || {};
@@ -2309,9 +2342,8 @@ async function checkAndSendThresholdReminders() {
     if (assignee.telegram_chat_id) targets.push(assignee.telegram_chat_id);
     for (const d of directorsRes.data || []) if (d.telegram_chat_id) targets.push(d.telegram_chat_id);
     const uniqueTargets = [...new Set(targets.filter(Boolean))];
-    await Promise.all(uniqueTargets.map(chatId => sendTelegramMessage(chatId, text).catch(err => console.warn('Reminder telegram failed:', err.message))));
+    sent += await dispatchReminder(cacheKey, uniqueTargets, text);
     reminderSentKeys.set(cacheKey, Date.now());
-    sent += uniqueTargets.length;
   }
   return { sent, mode: 'threshold' };
 }
@@ -2457,15 +2489,7 @@ function normalizeMonitorText(value) {
     .replace(/\s+/g, ' ').trim();
 }
 function monitorDateIso(value) {
-  const raw = String(value || '').trim();
-  const m = raw.match(/(\d{1,2})[.\/-](\d{1,2})[.\/-](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
-  if (!m) return null;
-  const dateIso = `${m[3]}-${String(m[2]).padStart(2,'0')}-${String(m[1]).padStart(2,'0')}`;
-  const time = `${String(m[4] || '00').padStart(2,'0')}:${String(m[5] || '00').padStart(2,'0')}`;
-  const d = dateFromTashkentLocal(dateIso, time);
-  if (!d) return null;
-  if (m[6]) d.setUTCSeconds(Number(m[6]));
-  return d.toISOString();
+  return readEvidenceTime(value)?.instant || null;
 }
 const MONITOR_MONTHS = {
   yanvar:1, januar:1, january:1, январ:1,
@@ -2488,12 +2512,13 @@ function monitoringPeriodToMonth(value) {
   let month = 0;
   const numeric = n.match(/(?:20\d{2})\s*[\/.\-]\s*(\d{1,2})/) || n.match(/\b(\d{1,2})\s*[\/.\-]\s*(?:20\d{2})\b/);
   if (numeric) month = Number(numeric[1]);
-  if (!month) for (const [name, no] of Object.entries(MONITOR_MONTHS)) if (n.includes(name)) { month = no; break; }
+  if (!month) for (const [name, no] of Object.entries(MONITOR_MONTHS)) if (n.split(/[^a-z0-9]+/).includes(name)) { month = no; break; }
   return month >= 1 && month <= 12 ? `${year}-${String(month).padStart(2,'0')}` : '';
 }
 function monitoringStatusGroup(status) {
   const n = normalizeMonitorText(status);
   if (!n) return 'unknown';
+  if (/\b(?:not accepted|unaccepted|ne prinyat|otklonen)\b/.test(n)) return 'problem';
   if (n.includes('rad') || n.includes('xato') || n.includes('qabul qilinm') || n.includes('error') || n.includes('rejected') || n.includes('bekor')) return 'problem';
   if ((n.includes('qabul qilin') || n.includes('accepted')) && (n.includes("o'z vaqtida") || n.includes('oz vaqtida') || n.includes('on time'))) return 'accepted_on_time';
   if ((n.includes('qabul qilin') || n.includes('accepted')) && (n.includes('kech') || n.includes('late'))) return 'accepted_late';
@@ -2501,25 +2526,8 @@ function monitoringStatusGroup(status) {
   if (n.includes('tekshiril') || n.includes('kutil') || n.includes('pending') || n.includes('jarayon')) return 'pending';
   return 'unknown';
 }
-function monitoringMonthFromIso(value) {
-  if (!value) return '';
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return '';
-  try {
-    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: SOLIQ_MONITOR_CONTROL_TIMEZONE, year:'numeric', month:'2-digit' }).formatToParts(d);
-    const y = parts.find(x => x.type === 'year')?.value;
-    const m = parts.find(x => x.type === 'month')?.value;
-    return y && m ? `${y}-${m}` : '';
-  } catch (_) {
-    return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}`;
-  }
-}
 function monitoringControlMonth(report = {}) {
-  // Hotfix 2 business rule: Nazorat jadvali HISOBOT DAVRI bo'yicha emas,
-  // amalda topshirilgan/bajarilgan oy bo'yicha yuritiladi.
-  // Masalan: Avgust hisoboti 11-sentabrda topshirildi -> Sentabr nazorat jadvali.
-  // report.period faqat dalil/tarix sifatida saqlanadi va sentAt yo'q bo'lsa fallback bo'ladi.
-  return monitoringMonthFromIso(report.sentAt) || monitoringMonthFromIso(report.checkedAt) || report.period || '';
+  return readEvidenceTime(report.sentAt)?.month || '';
 }
 function monitoringAcceptedGroup(group) {
   return ['accepted_on_time','accepted','accepted_late'].includes(String(group || ''));
@@ -2614,21 +2622,28 @@ function chooseAutoControlItem(reportName, items) {
     else if ((report.includes('suv resurs') || report.includes('suv soligi')) && itemName.includes('suv')) score = 90;
     else if (itemName.length > 4 && (report.includes(itemName) || itemName.includes(report.slice(0, Math.min(report.length, 30))))) score = 50;
     return { item, score };
-  }).sort((a,b)=>b.score-a.score);
-  return scored[0]?.score >= 50 ? scored[0].item : null;
+  });
+  const match = uniqueAtBestRank(scored, x => x.score, 50);
+  return { item:match.item?.item || null, ambiguous:match.ambiguous };
+}
+function resolveMappedControlItem(mapping, items) {
+  const id = String(mapping?.control_item_id || '');
+  const name = normalizeMonitorText(mapping?.control_item_name || '');
+  return uniqueAtBestRank(items, item => {
+    if (id) return String(item.id) === id ? 10 : 0;
+    return name && normalizeMonitorText(item.name) === name ? 10 : 0;
+  });
 }
 async function matchMonitoringControlItem(reportName) {
-  const items = await readControlItems().catch(() => normalizeControlItems(DEFAULT_CONTROL_ITEMS));
-  const mappings = await monitoringMappings();
-  const mapping = mappings.find(m => monitoringMappingMatches(m, reportName)) || null;
-  let item = null;
-  if (mapping) {
-    item = items.find(x => mapping.control_item_id && String(x.id) === String(mapping.control_item_id)) ||
-      items.find(x => mapping.control_item_name && normalizeMonitorText(x.name) === normalizeMonitorText(mapping.control_item_name)) ||
-      items.find(x => mapping.control_item_name && normalizeMonitorText(x.name).includes(normalizeMonitorText(mapping.control_item_name)));
-  }
-  if (!item) item = chooseAutoControlItem(reportName, items);
-  return { item, mapping };
+  const items = (await readControlItems()).filter(item => item.active !== false);
+  const mappings = (await monitoringMappings()).filter(m => monitoringMappingMatches(m, reportName));
+  if (!mappings.length) return { ...chooseAutoControlItem(reportName, items), mapping:null };
+  const priority = Number(mappings[0].priority ?? 100);
+  const first = mappings.filter(m => Number(m.priority ?? 100) === priority);
+  const resolved = first.map(mapping => ({ mapping, ...resolveMappedControlItem(mapping, items) }));
+  const ids = new Set(resolved.map(r => r.item?.id));
+  if (resolved.length > 1 && (ids.size !== 1 || ids.has(undefined))) return { item:null, mapping:null, ambiguous:true };
+  return resolved[0];
 }
 async function findMonitoringCompany(tin) {
   const { data, error } = await supabase.from('companies').select('*').eq('tin', String(tin || '')).maybeSingle();
@@ -2653,22 +2668,21 @@ async function monitoringDefaultAssignee() {
   return users.find(monitoringAssigneeAllowed) || null;
 }
 async function findMonitoringTask(companyId, item, period) {
+  if (!validMonth(period)) return { task:null, ambiguous:false };
   const tasks = await fetchAllRows('tasks', '*', { eq: [['company_id', companyId]], order: { column: 'created_at', ascending: false } });
   const itemNorm = normalizeMonitorText(item?.name || '');
-  const exact = tasks.filter(t => {
+  const result = uniqueAtBestRank(tasks, t => {
+    if (t.is_active === false) return 0;
     const marker = extractControlMarkerParts([t.director_note, t.description, t.title].filter(Boolean).join('\n'));
-    if (!marker || marker.month !== period) return false;
-    if (item?.id && marker.bandId && String(marker.bandId) === String(item.id)) return true;
-    return itemNorm && normalizeMonitorText(marker.band || '').includes(itemNorm);
+    if (marker) {
+      if (marker.month !== period) return 0;
+      if (marker.bandId && item?.id) return String(marker.bandId) === String(item.id) ? 10 : 0;
+      return itemNorm && normalizeMonitorText(marker.band || '') === itemNorm ? 5 : 0;
+    }
+    if (!String(t.deadline || '').startsWith(period + '-') || !itemNorm) return 0;
+    return normalizeMonitorText(t.type || '') === itemNorm || normalizeMonitorText(t.title || '') === itemNorm ? 1 : 0;
   });
-  const fallback = exact.length ? exact : tasks.filter(t => {
-    const title = normalizeMonitorText(`${t.title || ''} ${t.type || ''}`);
-    return t.deadline?.startsWith(period) && itemNorm && (title.includes(itemNorm) || itemNorm.includes(normalizeMonitorText(t.type || '')));
-  });
-  return fallback.sort((a,b) => {
-    const ad = isTaskDoneServer(a.status) ? 1 : 0, bd = isTaskDoneServer(b.status) ? 1 : 0;
-    return ad - bd || String(b.created_at || '').localeCompare(String(a.created_at || ''));
-  })[0] || null;
+  return { task:result.item, ambiguous:result.ambiguous };
 }
 function monitoringControlMarker(period, item) {
   return ['[NazoratJadvali]', `Oy: ${period}`, `Band: ${item.name}`, `BandID: ${item.id}`, 'Manba: My Soliq Monitoring'].join('\n');
@@ -2729,16 +2743,20 @@ async function notifyMonitoringProblem({ company, task, assignee, report }) {
 }
 async function upsertMonitoringImportBase(meta, parsed, report, force = false) {
   const dedupeKey = monitoringDedupeKey(meta, parsed.tin, report);
-  const existingRes = await supabase.from('monitoring_imports').select('*').eq('dedupe_key', dedupeKey).maybeSingle();
+  let existingRes = await supabase.from('monitoring_imports').select('*').eq('dedupe_key', dedupeKey).maybeSingle();
+  if (!existingRes.error && !existingRes.data && meta.legacyDedupeKey && meta.legacyDedupeKey !== dedupeKey) {
+    existingRes = await supabase.from('monitoring_imports').select('*').eq('dedupe_key', meta.legacyDedupeKey).maybeSingle();
+  }
   if (existingRes.error) {
     if (monitoringTableMissing(existingRes.error)) throw new Error('Stage 8.4.1 Supabase migration bajarilmagan: monitoring_imports jadvali topilmadi');
     throw existingRes.error;
   }
-  if (existingRes.data && !force) return { row: existingRes.data, duplicate: true };
+  if (existingRes.data && eventEvidenceChanged(existingRes.data, meta.rawPayload)) return { row:existingRes.data, conflict:true };
+  if (existingRes.data && !force && !shouldRetryImport(existingRes.data)) return { row: existingRes.data, duplicate: true };
   const base = {
     source: meta.source || 'telegram', source_chat_id: meta.chatId || null, source_message_id: meta.messageId ? String(meta.messageId) : null,
     source_sender_id: meta.senderId ? String(meta.senderId) : null, company_tin: parsed.tin, company_name_raw: parsed.companyName || null,
-    event_type: 'accepted_report', event_id: meta.eventId || null,
+    event_type: 'accepted_report', event_id: existingRes.data?.event_id || meta.eventId || null,
     report_name_raw: report.name, report_period: report.period || null, control_month: monitoringControlMonth(report) || null, sent_at: report.sentAt || null, checked_at: report.checkedAt || null,
     external_status: report.status || null, status_group: report.statusGroup || 'unknown', raw_text: parsed.rawText,
     raw_payload: meta.rawPayload || {}, dedupe_key: dedupeKey, processed_at: null, auto_action: 'received', error_message: null
@@ -2763,23 +2781,44 @@ async function updateMonitoringImport(id, patch) {
   if (error) throw error;
   return data;
 }
-async function processMonitoringReport(meta, parsed, report, { force = false } = {}) {
+const serializeMonitoringCompany = serialByKey();
+function eventEvidenceChanged(row, payload) {
+  if (!row.event_id || !row.raw_payload || !payload || !Object.keys(row.raw_payload).length) return false;
+  const evidence = e => ({ type:e.event_type || e.type, company:directEventCompany(e), data:e.data || {} });
+  return evidenceDigest(evidence(row.raw_payload)) !== evidenceDigest(evidence(payload));
+}
+function reviewMonitoringImport(row, reason, message, context = {}) {
+  return updateMonitoringImport(row.id, { ...context, auto_action:reason, error_message:message });
+}
+async function processMonitoringReport(meta, parsed, report, options = {}) {
+  return serializeMonitoringCompany(parsed.tin, () => processMonitoringReportUnlocked(meta, parsed, report, options));
+}
+async function processMonitoringReportUnlocked(meta, parsed, report, { force = false } = {}) {
   const base = await upsertMonitoringImportBase(meta, parsed, report, force);
-  if (base.duplicate && !force) return { duplicate: true, import: base.row };
+  if (base.conflict) return { import:await reviewMonitoringImport(base.row, 'review_event_conflict', 'Bir xil hodisa ID uchun dalil mazmuni o‘zgargan. Asl dalil saqlandi.') };
+  if (base.duplicate) return { duplicate:true, import:base.row };
   const row = base.row;
   try {
     const company = await findMonitoringCompany(parsed.tin);
     if (!company) return { import: await updateMonitoringImport(row.id, { auto_action:'company_not_found', error_message:`STIR ${parsed.tin} bo‘yicha korxona topilmadi` }) };
-    const { item, mapping } = await matchMonitoringControlItem(report.name);
+    const companyContext = { matched_company_id:company.id };
+    if (report.evidenceIssue) return { import:await reviewMonitoringImport(row, report.evidenceIssue, 'Hisobot dalili yoki holatida ziddiyat bor.', companyContext) };
+    if (!report.sentAt || !monitoringControlMonth(report)) return { import:await reviewMonitoringImport(row, 'review_execution_date', 'Haqiqiy topshirilgan sana yo‘q yoki yaroqsiz. Tekshirilgan sana ijro sanasi emas.', companyContext) };
+    if (!report.period) return { import:await reviewMonitoringImport(row, 'review_report_period', 'Hisobot davri aniqlanmadi. Asl matn dalilda saqlandi.', companyContext) };
+    if (report.statusGroup === 'unknown') return { import:await reviewMonitoringImport(row, 'review_status_unknown', 'Hisobot holati tasdiqlanmagan.', companyContext) };
+    const { item, mapping, ambiguous } = await matchMonitoringControlItem(report.name);
+    if (ambiguous) return { import:await reviewMonitoringImport(row, 'review_mapping_ambiguous', 'Bir nechta nazorat bandi mos keldi. Aniq bandni tekshiring.', companyContext) };
     if (!item) return { import: await updateMonitoringImport(row.id, { matched_company_id:company.id, auto_action:'mapping_not_found', error_message:'Hisobot Nazorat jadvali bandiga mapping qilinmadi' }) };
 
     // Nazorat jadvali oyi default bo'yicha real topshirilgan sana oyidan olinadi.
     // Masalan: 2026/Avgust hisobot 11.09.2026 da topshirilgan -> 2026-09 Nazorat jadvali.
     const controlMonth = monitoringControlMonth(report);
-    let task = await findMonitoringTask(company.id, item, controlMonth);
+    const matched = await findMonitoringTask(company.id, item, controlMonth);
+    if (matched.ambiguous) return { import:await reviewMonitoringImport(row, 'review_task_ambiguous', 'Bir nechta vazifa mos keldi. Hech biri avtomatik tasdiqlanmadi.', { ...companyContext, matched_control_item_id:item.id, matched_control_item_name:item.name }) };
+    let task = matched.task;
     let assignee = task?.assignee_id ? await getById('app_users', task.assignee_id).catch(()=>null) : null;
     let created = false;
-    if (!task && SOLIQ_MONITOR_CREATE_MISSING_TASK && controlMonth) {
+    if (!task && SOLIQ_MONITOR_CREATE_MISSING_TASK && monitoringAcceptedGroup(report.statusGroup)) {
       assignee = await monitoringDefaultAssignee();
       // Qabul qilingan fakt Nazorat jadvalida aks etishi uchun default xodim topilmasa ham tizim topshirig'ini assigneesiz yarata oladi.
       task = await createMonitoringTask(company, item, controlMonth, assignee, report);
@@ -2792,6 +2831,10 @@ async function processMonitoringReport(meta, parsed, report, { force = false } =
     // Hotfix 2: My Soliq tashqi manbada hisobot qabul qilingan bo'lsa, bu bajarilganlikning faktik tasdig'i.
     // Shuning uchun topshiriq kimga biriktirilganidan qat'i nazar Nazorat jadvalida Tasdiqlandi bo'ladi; mas'ul xodim o'zgartirilmaydi.
     if (monitoringAcceptedGroup(report.statusGroup)) {
+      if (['Bekor qilindi','Bajarilmadi'].includes(task.status) ||
+          /\[TopshirishZarurEmas\]/i.test([task.director_note,task.description,task.title].join('\n'))) {
+        return { import:await reviewMonitoringImport(row,'review_task_excluded','Bekor qilingan yoki topshirish zarur emas deb belgilangan vazifa o‘zgartirilmadi.',common) };
+      }
       if (!SOLIQ_MONITOR_ACCEPTED_SYNC_ANY_ASSIGNEE && !monitoringAssigneeAllowed(assignee)) {
         return { import: await updateMonitoringImport(row.id, { ...common, auto_action:'assignee_mismatch', error_message:`Topshiriq ${assignee?.full_name || 'boshqa xodim'}ga biriktirilgan; ENV bo‘yicha avtomatik tasdiqlash cheklangan` }) };
       }
@@ -2803,8 +2846,9 @@ async function processMonitoringReport(meta, parsed, report, { force = false } =
 
     // Muammoli hisobot bo'lsa aynan biriktirilgan xodim va direktor ogohlantiriladi.
     if (report.statusGroup === 'problem') {
-      await notifyMonitoringProblem({ company, task, assignee, report });
-      return { import: await updateMonitoringImport(row.id, { ...common, auto_action:'problem_notified', error_message:report.status || 'Muammoli holat' }), controlMonth };
+      // Recovery/reprocess never sends historical notices again.
+      if (!force) await notifyMonitoringProblem({ company, task, assignee, report });
+      return { import:await reviewMonitoringImport(row,'review_report_problem',report.status || 'Hisobotda muammoli holat',common),controlMonth };
     }
     return { import: await updateMonitoringImport(row.id, { ...common, auto_action:'no_status_action', error_message:`Tashqi holat avtomatik yopish uchun yetarli emas. Nazorat oyi: ${controlMonth || '-'}` }), controlMonth };
   } catch (err) {
@@ -2833,18 +2877,24 @@ function monitorImportSecretAllowed(req) {
   if (!SOLIQ_MONITOR_IMPORT_SECRET) return true;
   return String(req.headers['x-soliq-monitor-secret'] || req.body?.secret || '') === SOLIQ_MONITOR_IMPORT_SECRET;
 }
+const MONITORING_REVIEW_FILTER = 'auto_action.like.review_%,auto_action.in.(bank_executed_review,mapping_not_found,company_not_found,task_not_found,assignee_mismatch,error)';
 async function soliqMonitorDiagnostics() {
   const since = new Date(Date.now() - 30*24*60*60*1000).toISOString();
-  const [directCountRes, latestDirectRes, latestAnyRes] = await Promise.all([
+  const [directCountRes, latestDirectRes, latestAnyRes, latestHandledRes, reviewRes] = await Promise.all([
     supabase.from('monitoring_imports').select('id',{count:'exact',head:true}).gte('created_at',since).eq('source','direct_api'),
     supabase.from('monitoring_imports').select('created_at,company_tin,company_name_raw,event_type,auto_action,error_message,status_group').eq('source','direct_api').order('created_at',{ascending:false}).limit(1).maybeSingle(),
-    supabase.from('monitoring_imports').select('created_at,source,company_tin,event_type,auto_action,error_message').order('created_at',{ascending:false}).limit(1).maybeSingle()
+    supabase.from('monitoring_imports').select('created_at,source,company_tin,event_type,auto_action,error_message').order('created_at',{ascending:false}).limit(1).maybeSingle(),
+    supabase.from('monitoring_imports').select('processed_at').not('processed_at','is',null).in('auto_action',['auto_completed','auto_approved','created_auto_completed','created_auto_approved','already_done','bank_executed_review']).order('processed_at',{ascending:false}).limit(1).maybeSingle(),
+    supabase.from('monitoring_imports').select('id',{count:'exact',head:true}).gte('created_at',since).or(MONITORING_REVIEW_FILTER)
   ]);
   if (directCountRes.error) throw directCountRes.error;
   if (latestDirectRes.error) throw latestDirectRes.error;
   if (latestAnyRes.error) throw latestAnyRes.error;
   return {
     directApiCount30d: directCountRes.count || 0,
+    lastHandledEvidenceAt:latestHandledRes.error ? null : latestHandledRes.data?.processed_at || null,
+    reviewEvidenceCount30d:reviewRes.error ? null : reviewRes.count ?? 0,
+    sourcePollStatus:'not_observed',
     lastDirectAt: latestDirectRes.data?.created_at || null,
     lastDirectTin: latestDirectRes.data?.company_tin || null,
     lastDirectCompany: latestDirectRes.data?.company_name_raw || null,
@@ -2926,6 +2976,9 @@ app.get('/api/soliq-monitor/imports', async (req, res) => {
     const limit = Math.min(500, Math.max(10, Number(req.query.limit || 200)));
     let q = supabase.from('monitoring_imports').select('*').order('created_at',{ascending:false}).limit(limit);
     if (req.query.statusGroup) q = q.eq('status_group', cleanText(req.query.statusGroup));
+    if (validMonth(req.query.controlMonth)) q = q.eq('control_month',req.query.controlMonth);
+    if (req.query.reportPeriod) q = q.eq('report_period',cleanText(req.query.reportPeriod).slice(0,100));
+    if (req.query.review === '1') q = q.or(MONITORING_REVIEW_FILTER);
     if (req.query.tin) q = q.eq('company_tin', onlyDigits(req.query.tin));
     const { data, error } = await q;
     if (error) throw error;
@@ -3001,28 +3054,19 @@ app.delete('/api/soliq-monitor/mappings/:id', async (req, res) => {
 function directEventStatusGroup(eventType, value) {
   const n = normalizeMonitorText(value);
   if (eventType === 'tax_payment') {
-    if (n.includes('rad') || n.includes('rejected') || n.includes('bekor') || n.includes('xato')) return 'rejected';
-    if (n.includes("to'langan") || n.includes('tolangan') || n.includes('тўланган') || n.includes('туланган') || n.includes('paid') || n.includes('оплачен')) return 'paid';
+    if (n.includes('rad') || n.includes('rejected') || n.includes('bekor') || n.includes('xato') || /\b(?:cancelled|canceled|reversed|otklonen|otmenen)\b/.test(n)) return 'rejected';
+    if (/\b(?:unpaid|not paid|ne oplachen|tolanmagan|to'lanmagan)\b/.test(n)) return 'pending';
+    if (n.includes("to'langan") || n.includes('tolangan') || n.includes('тўланган') || n.includes('туланган') || /\b(?:paid|oplachen|oplacheno)\b/.test(n)) return 'paid';
     if (n.includes('kutil') || n.includes('pending') || n.includes('jarayon')) return 'pending';
     return 'unknown';
   }
   return monitoringStatusGroup(value);
 }
-function directDateOnly(value) {
-  const raw = String(value || '').trim();
-  const iso = raw.match(/^(20\d{2})-(\d{2})-(\d{2})/)?.[0];
-  if (iso) return iso;
-  const m = raw.match(/(\d{1,2})[.\/-](\d{1,2})[.\/-](20\d{2})/);
-  return m ? `${m[3]}-${String(m[2]).padStart(2,'0')}-${String(m[1]).padStart(2,'0')}` : '';
-}
-function directControlMonthFromDate(value) {
-  const d = directDateOnly(value);
-  return d ? d.slice(0,7) : '';
-}
+
 function directEventId(event) {
   const supplied = cleanText(event?.event_id || event?.eventId || '');
   if (supplied) return supplied;
-  return createHash('sha256').update(JSON.stringify(event || {})).digest('hex');
+  return evidenceDigest({type:event?.event_type || event?.type, company:directEventCompany(event), data:event?.data || {}});
 }
 function directEventCompany(event) {
   const c = event?.company || {};
@@ -3034,27 +3078,22 @@ function directEventCompany(event) {
 function structuredReportFromEvent(event) {
   const d = event?.data || {};
   const year = cleanText(d.year || '');
-  const periodName = cleanText(d.period || '');
+  const periodName = cleanText(d.period || d.report_period || '');
   const periodRaw = [year, periodName].filter(Boolean).join(' / ');
-  let period = monitoringPeriodToMonth(periodRaw);
-  if (!period && /^20\d{2}-\d{2}$/.test(periodName)) period = periodName;
+  const period = validMonth(periodName) ? periodName : monitoringPeriodToMonth(periodRaw);
   const sentRaw = cleanText(d.sent_at_raw || d.sent_at || '');
-  const checkedRaw = cleanText(d.checked_at_raw || d.checked_at || '');
-  const sentAt = d.sent_at && /^20\d{2}-/.test(String(d.sent_at)) ? String(d.sent_at) : monitorDateIso(sentRaw);
-  const checkedAt = d.checked_at && /^20\d{2}-/.test(String(d.checked_at)) ? String(d.checked_at) : monitorDateIso(checkedRaw);
+  const checkedRaw = cleanText(d.checked_at_raw || d.checked_at || event.observed_at || '');
+  const sentAt = monitorDateIso(d.sent_at || sentRaw);
+  const checkedAt = monitorDateIso(d.checked_at || checkedRaw);
   const status = cleanText(d.external_status || d.status || '');
-  // Defensive normalization: eski Soliq Monitor versiyasi kirillcha
-  // «Қабул қилинган ўз вақтида» holatini status_group=unknown deb yuborgan.
-  // unknown/unrecognized guruh tashqi statusdan qayta hisoblanadi.
-  const suppliedGroup = cleanText(d.status_group || '');
-  const validGroups = new Set(['accepted_on_time','accepted','accepted_late','problem','pending']);
-  const statusGroup = validGroups.has(suppliedGroup) ? suppliedGroup : monitoringStatusGroup(status);
+  const statusEvidence = reconcileEvidenceStatus(d.status_group, monitoringStatusGroup(status), ['accepted_on_time','accepted','accepted_late','problem','pending']);
+  const primary = readEvidenceTime(d.sent_at);
+  const raw = readEvidenceTime(d.sent_at_raw);
+  const dateConflict = !!(primary && raw && primary.localDate !== raw.localDate);
   return {
-    name: cleanText(d.name || d.report_name || ''), periodRaw, period,
-    sentAt: sentAt || null, sentRaw: sentRaw || String(d.sent_at || ''), status,
-    statusGroup,
-    checkedAt: checkedAt || null, checkedRaw: checkedRaw || String(d.checked_at || ''),
-    rawBlock: JSON.stringify(d)
+    name:cleanText(d.name || d.report_name || ''), periodRaw, period, sentAt, sentRaw, status,
+    statusGroup:statusEvidence.group, evidenceIssue:dateConflict ? 'review_date_conflict' : statusEvidence.reason,
+    checkedAt, checkedRaw, rawBlock:JSON.stringify(d)
   };
 }
 async function monitoringTaxMappings() {
@@ -3081,55 +3120,42 @@ function chooseAutoTaxControlItem(taxCode, taxName, items) {
     if (name && x.length > 4 && (name.includes(x) || x.includes(name.slice(0, Math.min(name.length, 24))))) return 50;
     return 0;
   };
-  const ranked = arr.map(item=>({item,score:scoreItem(item)})).sort((a,b)=>b.score-a.score);
-  return ranked[0]?.score >= 50 ? ranked[0].item : null;
+  return uniqueAtBestRank(arr, scoreItem, 50);
 }
 async function matchTaxPaymentControlItem(taxCode, taxName) {
   const code = String(taxCode || '').replace(/^0+/, '') || '0';
-  const items = await readControlItems().catch(() => normalizeControlItems(DEFAULT_CONTROL_ITEMS));
-  const mappings = await monitoringTaxMappings();
-  const mapping = mappings.find(m => String(m.tax_code || '').replace(/^0+/, '') === code) || null;
-  let item = null;
-  if (mapping) {
-    item = items.find(x => mapping.control_item_id && String(x.id) === String(mapping.control_item_id)) ||
-      items.find(x => mapping.control_item_name && normalizeMonitorText(x.name) === normalizeMonitorText(mapping.control_item_name)) ||
-      items.find(x => mapping.control_item_name && normalizeMonitorText(x.name).includes(normalizeMonitorText(mapping.control_item_name)));
-  }
-  if (!item) item = chooseAutoTaxControlItem(code, taxName, items);
-  const requiredCodes = Array.isArray(mapping?.required_codes) && mapping.required_codes.length
-    ? mapping.required_codes.map(x => String(x).replace(/^0+/, '') || '0')
-    : (['46','36'].includes(code) ? ['46','36'] : [code]);
-  return { item, mapping, requiredCodes, groupKey: mapping?.group_key || (['46','36'].includes(code) ? 'payroll_taxes' : `tax_${code}`) };
-}
-function paymentEvidenceNote(data, requiredCodes = []) {
-  return [
-    'My Soliq Monitoring · Soliq to‘lovi',
-    `Soliq: ${data.tax_code || '-'} — ${data.tax_name || '-'}`,
-    `Topshiriqnoma: ${data.payment_no || '-'}`,
-    `To‘lov sanasi: ${data.payment_date || '-'}`,
-    `Summa: ${data.amount_raw || data.amount || '-'}`,
-    `Holat: ${data.external_status || '-'}`,
-    requiredCodes.length > 1 ? `To‘liq tasdiq uchun kodlar: ${requiredCodes.join(', ')}` : ''
-  ].filter(Boolean).join('\n');
+  const items = (await readControlItems()).filter(item => item.active !== false);
+  const mappings = (await monitoringTaxMappings()).filter(m => String(m.tax_code || '').replace(/^0+/, '') === code);
+  if (mappings.length > 1) return { item:null, ambiguous:true };
+  const mapping = mappings[0] || null;
+  const { item, ambiguous } = mapping ? resolveMappedControlItem(mapping, items) : chooseAutoTaxControlItem(code, taxName, items);
+  return { item, mapping, ambiguous, groupKey:mapping?.group_key || (['46','36'].includes(code) ? 'payroll_taxes' : 'tax_' + code) };
 }
 async function upsertTaxPaymentImport(event, meta, companyInfo, data, statusGroup, controlMonth) {
   const eventId = directEventId(event);
   const dedupeKey = createHash('sha256').update(`direct-event|${eventId}`).digest('hex');
-  const existing = await supabase.from('monitoring_imports').select('*').eq('dedupe_key',dedupeKey).maybeSingle();
+  let existing = await supabase.from('monitoring_imports').select('*').eq('dedupe_key',dedupeKey).maybeSingle();
+  if (!existing.error && !existing.data && meta.legacyDedupeKey && meta.legacyDedupeKey !== dedupeKey) {
+    existing = await supabase.from('monitoring_imports').select('*').eq('dedupe_key',meta.legacyDedupeKey).maybeSingle();
+  }
   if (existing.error) throw existing.error;
   const base = {
-    source: meta.source || 'direct_api', source_chat_id:null, source_message_id:eventId, source_sender_id:'soliq-monitor',
-    event_type:'tax_payment', event_id:eventId,
+    source: meta.source || 'direct_api', source_chat_id:null, source_message_id:existing.data?.source_message_id || eventId, source_sender_id:'soliq-monitor',
+    event_type:'tax_payment', event_id:existing.data?.event_id || eventId,
     company_tin:companyInfo.tin, company_name_raw:companyInfo.name || null,
-    report_name_raw:data.tax_name || `Soliq kodi ${data.tax_code || '-'}`, report_period:controlMonth || null, control_month:controlMonth || null,
-    sent_at:data.payment_date ? `${data.payment_date}T00:00:00+05:00` : null, checked_at:event.observed_at || new Date().toISOString(),
+    report_name_raw:data.tax_name || `Soliq kodi ${data.tax_code || '-'}`, report_period:data.liability_period || null, control_month:controlMonth || null,
+    sent_at:data.executed_at || null, checked_at:monitorDateIso(event.observed_at),
     external_status:data.external_status || null, status_group:statusGroup,
     tax_code:String(data.tax_code || ''), tax_name_raw:data.tax_name || null, payment_no:data.payment_no || null,
     payment_date:data.payment_date || null, amount:data.amount === null || data.amount === undefined ? null : Number(data.amount), amount_raw:data.amount_raw || null,
-    raw_text:JSON.stringify(event), raw_payload:event, dedupe_key:dedupeKey, processed_at:null, auto_action:'received', error_message:null
+    raw_text:JSON.stringify(event), raw_payload:event, dedupe_key:existing.data?.dedupe_key || dedupeKey, processed_at:null, auto_action:'received', error_message:null
   };
+  if (existing.data && eventEvidenceChanged(existing.data, event)) return { row:existing.data, conflict:true };
   if (existing.data) {
-    return { row:existing.data, duplicate:true };
+    if (!meta.force && !shouldRetryImport(existing.data)) return { row:existing.data, duplicate:true };
+    const {data:row,error} = await supabase.from('monitoring_imports').update(base).eq('id',existing.data.id).select('*').single();
+    if (error) throw error;
+    return { row, duplicate:false };
   }
   const { data:row, error } = await supabase.from('monitoring_imports').insert(base).select('*').single();
   if (error) {
@@ -3141,83 +3167,62 @@ async function upsertTaxPaymentImport(event, meta, companyInfo, data, statusGrou
   }
   return { row, duplicate:false };
 }
-async function latestTaxPaymentState(companyId, item, controlMonth, requiredCodes) {
-  let q = supabase.from('monitoring_imports').select('tax_code,status_group,external_status,payment_no,payment_date,amount,amount_raw,created_at,id')
-    .eq('event_type','tax_payment').eq('matched_company_id',companyId).eq('control_month',controlMonth)
-    .order('created_at',{ascending:false}).limit(500);
-  if (item?.id) q = q.eq('matched_control_item_id',String(item.id));
-  else if (item?.name) q = q.eq('matched_control_item_name',String(item.name));
-  const { data, error } = await q;
-  if (error) throw error;
-  const latest = new Map();
-  for (const row of data || []) {
-    const code = String(row.tax_code || '').replace(/^0+/, '') || '0';
-    if (!latest.has(code)) latest.set(code,row);
-  }
-  const details = requiredCodes.map(code=>({code,row:latest.get(String(code)) || null}));
-  const paidCount = details.filter(x=>x.row?.status_group === 'paid').length;
-  return { details, paidCount, total:requiredCodes.length, complete:requiredCodes.length > 0 && paidCount === requiredCodes.length };
+async function processMonitoringTaxPayment(event, meta = {}, options = {}) {
+  return serializeMonitoringCompany(directEventCompany(event).tin, () => processMonitoringTaxPaymentUnlocked(event,meta,options));
 }
-async function markTaskPartialFromTax(task, data, progress) {
-  const oldStatus = task.status;
-  let updated = task;
-  if (!isTaskDoneServer(oldStatus) && ['Yangi','Qabul qilindi'].includes(oldStatus)) {
-    const { data:row, error } = await supabase.from('tasks').update({status:'Bajarilmoqda',updated_at:new Date().toISOString()}).eq('id',task.id).select('*').single();
-    if (error) throw error;
-    updated = row;
-  }
-  const note = `${paymentEvidenceNote(data)}\nQisman: ${progress.paidCount}/${progress.total}`;
-  await addTaskHistory(task.id, task.assignee_id || null, 'My Soliq Monitoring: soliq to‘lovi qisman bajarildi', oldStatus, updated.status, note);
-  return updated;
-}
-async function processMonitoringTaxPayment(event, meta = {}, {force=false} = {}) {
+async function processMonitoringTaxPaymentUnlocked(event, meta = {}, { force = false } = {}) {
   const companyInfo = directEventCompany(event);
   const d = event?.data || {};
+  const executed = readEvidenceTime(d.executed_at || d.paid_at || d.execution_date || d.payment_date);
+  const executionAlternatives = [d.executed_at, d.paid_at, d.execution_date, d.payment_date].filter(Boolean);
+  const dateConflict = executed && executionAlternatives.some(value => readEvidenceTime(value)?.localDate !== executed.localDate);
+  const amountText = String(d.amount ?? '').trim();
+  const amount = /^\d+(?:\.\d{1,2})?$/.test(amountText) ? Number(amountText) : null;
+  const external_status = cleanText(d.external_status || d.status || '');
   const data = {
-    payment_no:cleanText(d.payment_no || ''), payment_date:directDateOnly(d.payment_date || d.order_date_raw || ''),
-    tax_code:String(d.tax_code || '').replace(/^0+/, '') || '0', tax_name:cleanText(d.tax_name || ''),
-    amount:d.amount === null || d.amount === undefined ? null : Number(d.amount), amount_raw:cleanText(d.amount_raw || ''),
-    external_status:cleanText(d.external_status || d.status || ''), status_group:cleanText(d.status_group || '')
+    payment_no:cleanText(d.payment_no || ''),
+    payment_date:executed?.localDate || '',
+    executed_at:executed?.instant || null,
+    liability_period:cleanText(d.liability_period || d.tax_period || d.report_period || ''),
+    tax_code:/^\d+$/.test(String(d.tax_code || '').trim()) ? String(d.tax_code).trim().replace(/^0+/,'') : '',
+    tax_name:cleanText(d.tax_name || ''),
+    amount:Number.isFinite(amount) ? amount : null, amount_raw:cleanText(d.amount_raw || ''), external_status
   };
-  const statusGroup = ['paid','rejected','pending','unknown'].includes(data.status_group) ? data.status_group : directEventStatusGroup('tax_payment',data.external_status);
-  const controlMonth = directControlMonthFromDate(data.payment_date || event.observed_at) || monitoringMonthFromIso(event.observed_at) || '';
-  const base = await upsertTaxPaymentImport(event,meta,companyInfo,data,statusGroup,controlMonth);
-  if (base.duplicate && !force && base.row?.processed_at) return {duplicate:true,import:base.row};
+  if (!data.liability_period && d.period) data.liability_period = cleanText([d.year, d.period].filter(Boolean).join(' / '));
+  const status = reconcileEvidenceStatus(d.status_group, directEventStatusGroup('tax_payment', external_status), ['paid','rejected','pending']);
+  const controlMonth = executed?.month || '';
+  const base = await upsertTaxPaymentImport(event,{ ...meta, force },companyInfo,data,status.group,controlMonth);
+  if (base.conflict) return { import:await reviewMonitoringImport(base.row, 'review_event_conflict', 'Bir xil hodisa ID uchun dalil mazmuni o‘zgargan. Asl dalil saqlandi.') };
+  if (base.duplicate) return { duplicate:true, import:base.row };
   const row = base.row;
   try {
-    if (!companyInfo.tin) return { import: await updateMonitoringImport(row.id,{auto_action:'company_not_found',error_message:'STIR berilmagan'}) };
     const company = await findMonitoringCompany(companyInfo.tin);
-    if (!company) return { import: await updateMonitoringImport(row.id,{auto_action:'company_not_found',error_message:`STIR ${companyInfo.tin} bo‘yicha korxona topilmadi`}) };
-    const {item,mapping,requiredCodes,groupKey} = await matchTaxPaymentControlItem(data.tax_code,data.tax_name);
-    if (!item) return { import: await updateMonitoringImport(row.id,{matched_company_id:company.id,auto_action:'mapping_not_found',error_message:`Soliq kodi ${data.tax_code} Nazorat bandiga mapping qilinmadi`}) };
-    let task = await findMonitoringTask(company.id,item,controlMonth);
-    let assignee = task?.assignee_id ? await getById('app_users',task.assignee_id).catch(()=>null) : null;
-    let created=false;
-    const pseudoReport={name:`Soliq to‘lovi: ${data.tax_code} — ${data.tax_name}`,period:controlMonth,periodRaw:controlMonth,status:data.external_status,statusGroup,sentAt:data.payment_date?`${data.payment_date}T00:00:00+05:00`:null,sentRaw:data.payment_date,checkedAt:event.observed_at||new Date().toISOString(),checkedRaw:event.observed_at||''};
-    if (!task && SOLIQ_MONITOR_CREATE_MISSING_TASK && controlMonth) {
-      assignee = await monitoringDefaultAssignee();
-      task = await createMonitoringTask(company,item,controlMonth,assignee,pseudoReport);
-      created=true;
+    if (!company) return { import:await reviewMonitoringImport(row,'company_not_found','STIR bo‘yicha korxona topilmadi.') };
+    const companyContext = { matched_company_id:company.id };
+    if (status.reason) return { import:await reviewMonitoringImport(row,status.reason,'To‘lov holati ziddiyatli yoki aniqlanmagan.',companyContext) };
+    if (dateConflict) return { import:await reviewMonitoringImport(row,'review_date_conflict','To‘lov sanasi dalillari bir-biriga mos kelmadi.',companyContext) };
+    if (!controlMonth) return { import:await reviewMonitoringImport(row,'review_execution_date','Haqiqiy ijro sanasi yo‘q yoki yaroqsiz. Kuzatuv sanasi va topshiriqnoma sanasi ijro sanasi emas.',companyContext) };
+    if (!data.tax_code || !data.payment_no || (status.group === 'paid' && !(data.amount > 0))) {
+      return { import:await reviewMonitoringImport(row,'review_payment_details','Soliq kodi, topshiriqnoma raqami yoki ijro etilgan summa to‘liq emas.',companyContext) };
     }
-    if (!task) return { import: await updateMonitoringImport(row.id,{matched_company_id:company.id,matched_control_item_id:item.id,matched_control_item_name:item.name,tax_group_key:groupKey,auto_action:'task_not_found',error_message:`Mos nazorat topshirig‘i topilmadi (Nazorat oyi: ${controlMonth || '-'})`}) };
-    if (!assignee && task.assignee_id) assignee=await getById('app_users',task.assignee_id).catch(()=>null);
-    const common={matched_company_id:company.id,matched_control_item_id:item.id,matched_control_item_name:item.name,mapping_id:null,tax_mapping_id:mapping?.id||null,tax_group_key:groupKey,matched_task_id:task.id,assignee_id:assignee?.id||null,control_month:controlMonth};
-    await updateMonitoringImport(row.id,{...common,auto_action:'received',error_message:null});
-    if (statusGroup === 'rejected') {
-      await notifyMonitoringProblem({company,task,assignee,report:pseudoReport});
-      return {import:await updateMonitoringImport(row.id,{...common,auto_action:'payment_rejected_notified',error_message:data.external_status||'Bank tomonidan rad etilgan'}),controlMonth};
-    }
-    if (statusGroup !== 'paid') return {import:await updateMonitoringImport(row.id,{...common,auto_action:'payment_pending',error_message:`To‘lov holati: ${data.external_status||statusGroup}`}),controlMonth};
-    const progress = await latestTaxPaymentState(company.id,item,controlMonth,requiredCodes);
-    if (!progress.complete) {
-      const updatedTask=await markTaskPartialFromTax(task,data,progress);
-      return {import:await updateMonitoringImport(row.id,{...common,auto_action:`payment_partial_${progress.paidCount}_${progress.total}`,error_message:`Majburiy soliq kodlari: ${requiredCodes.join(', ')}. To‘langan: ${progress.paidCount}/${progress.total}`}),task:updatedTask,progress,controlMonth};
-    }
-    pseudoReport.status=`Bank tomonidan to‘langan · ${requiredCodes.join('+')}`;
-    const done=await autoCompleteMonitoringTask(task,pseudoReport);
-    return {import:await updateMonitoringImport(row.id,{...common,auto_action:created?`created_payment_${done.action}`:`payment_${done.action}`,error_message:`Tasdiqlangan soliq kodlari: ${requiredCodes.join(', ')}`}),task:done.task,progress,controlMonth};
+    const { item,mapping,ambiguous,groupKey } = await matchTaxPaymentControlItem(data.tax_code,data.tax_name);
+    if (ambiguous) return { import:await reviewMonitoringImport(row,'review_mapping_ambiguous','To‘lov uchun bir nechta nazorat bandi mos keldi.',companyContext) };
+    if (!item) return { import:await reviewMonitoringImport(row,'mapping_not_found','To‘lovga mos nazorat bandi topilmadi.',companyContext) };
+    const itemContext = { ...companyContext, matched_control_item_id:item.id, matched_control_item_name:item.name, mapping_id:null, tax_mapping_id:mapping?.id||null, tax_group_key:groupKey, control_month:controlMonth };
+    const {task,ambiguous:ambiguousTask} = await findMonitoringTask(company.id,item,controlMonth);
+    if (ambiguousTask) return { import:await reviewMonitoringImport(row,'review_task_ambiguous','To‘lovga bir nechta vazifa mos keldi.',itemContext) };
+    const context = { ...itemContext, matched_task_id:task?.id||null, assignee_id:task?.assignee_id||null };
+    // A bank order does not prove settlement of an assessed liability. Keep
+    // each order/status; do not create, complete or reopen historical tasks.
+    const action = bankEvidenceAction(status.group);
+    const note = {
+      bank_executed_review:'Bank ijrosi qayd etildi. Soliq majburiyati qoplangani tasdiqlanmagan.',
+      review_payment_rejected:'Bank to‘lovni rad etdi yoki qaytardi. Nazorat holatini tekshiring.',
+      payment_pending:'Bank ijrosi hali tasdiqlanmagan.'
+    }[action];
+    return { import:await reviewMonitoringImport(row,action,note,context), task, controlMonth, settlement:'unverified' };
   } catch (err) {
-    await updateMonitoringImport(row.id,{auto_action:'error',error_message:err.message||'Tax payment import xatosi'}).catch(()=>{});
+    await updateMonitoringImport(row.id,{auto_action:'error',error_message:err.message||'Soliq to‘lovi import xatosi'}).catch(()=>{});
     throw err;
   }
 }
@@ -3226,7 +3231,10 @@ async function processDirectSoliqEvent(event,{force=false}={}) {
   const eventType=cleanText(event.event_type||event.type||'');
   const companyInfo=directEventCompany(event);
   if (!companyInfo.tin) throw new Error('company.tin/STIR kerak');
-  const meta={source:'direct_api',eventId:directEventId(event),messageId:directEventId(event),senderId:'soliq-monitor',rawPayload:event};
+  const eventId = directEventId(event);
+  const legacyEventId = event.event_id || event.eventId ? '' : createHash('sha256').update(JSON.stringify(event)).digest('hex');
+  const legacyDedupeKey = legacyEventId ? createHash('sha256').update('direct-event|' + legacyEventId).digest('hex') : '';
+  const meta={source:'direct_api',eventId,messageId:eventId,senderId:'soliq-monitor',rawPayload:event,legacyDedupeKey};
   if (eventType === 'accepted_report') {
     const report=structuredReportFromEvent(event);
     if (!report.name) throw new Error('accepted_report uchun data.name kerak');
@@ -3247,7 +3255,7 @@ app.get('/api/integrations/soliq-monitor/health', async (req,res)=>{
     if (!monitorImportSecretAllowed(req)) return res.status(401).json({ok:false,error:'Unauthorized'});
     ensureDb();
     const [maps,taxMaps,diagnostics]=await Promise.all([monitoringMappings().catch(()=>[]),monitoringTaxMappings().catch(()=>[]),soliqMonitorDiagnostics()]);
-    return res.json({ok:true,stage:'8.4.3-render-standalone',integration:'Unified Soliq Integration',directApi:true,reportMappings:maps.length,taxMappings:taxMaps.length,...diagnostics,serverTime:new Date().toISOString()});
+    return res.json({ok:true,stage:'8.4.3-render-standalone',release:APP_STAGE,integration:'Unified Soliq Integration',directApi:true,reportMappings:maps.length,taxMappings:taxMaps.length,...diagnostics,serverTime:new Date().toISOString()});
   } catch(err){ return handleError(res,err); }
 });
 app.post('/api/integrations/soliq-monitor/probe', async (req,res)=>{
@@ -3256,7 +3264,7 @@ app.post('/api/integrations/soliq-monitor/probe', async (req,res)=>{
     ensureDb();
     const diagnostics=await soliqMonitorDiagnostics();
     console.log(`[Soliq Direct Sync] PROBE accepted; direct30d=${diagnostics.directApiCount30d}; last=${diagnostics.lastDirectAt || '-'}`);
-    return res.json({ok:true,stage:'8.4.3-render-standalone',probe:true,...diagnostics,serverTime:new Date().toISOString()});
+    return res.json({ok:true,stage:'8.4.3-render-standalone',release:APP_STAGE,probe:true,...diagnostics,serverTime:new Date().toISOString()});
   } catch(err){ return handleError(res,err); }
 });
 app.post('/api/integrations/soliq-monitor/events', async (req,res)=>{
@@ -3265,19 +3273,28 @@ app.post('/api/integrations/soliq-monitor/events', async (req,res)=>{
     ensureDb();
     const events=Array.isArray(req.body?.events)?req.body.events:[req.body];
     if (!events.length || !events[0]) return res.status(400).json({ok:false,error:'Event kerak'});
+    if (events.length > 200) return res.status(400).json({ok:false,error:'Bir yuborishda ko‘pi bilan 200 hodisa yuboring'});
     const results=[];
-    for (const event of events.slice(0,200)) {
+    for (const [index,event] of events.entries()) {
       const eventId=directEventId(event);
       const type=cleanText(event?.event_type||event?.type||'');
       const tin=directEventCompany(event).tin;
       console.log(`[Soliq Direct Sync] IN event=${type || '-'} tin=${tin || '-'} id=${eventId.slice(0,12)}`);
-      const processed=await processDirectSoliqEvent(event);
+      let processed;
+      try { processed = await processDirectSoliqEvent(event); }
+      catch (err) {
+        if (events.length === 1) throw err;
+        results.push({ok:false,index,eventId,error:err.message || 'Import xatosi'});
+        continue;
+      }
       results.push(processed);
       const imp=processed?.result?.import || processed?.result?.result?.import || null;
       console.log(`[Soliq Direct Sync] OUT event=${type || '-'} tin=${tin || '-'} action=${imp?.auto_action || '-'} error=${imp?.error_message || '-'}`);
     }
     const diagnostics=await soliqMonitorDiagnostics();
-    return res.json({ok:true,processed:results.length,results,diagnostics});
+    const processed=results.filter(row => row.ok).length;
+    const failed=results.length - processed;
+    return res.status(failed ? 207 : 200).json({ok:failed === 0,processed,failed,results,diagnostics});
   } catch(err){ console.error('[Soliq Direct Sync] ERROR', err); return handleError(res,err); }
 });
 app.get('/api/soliq-monitor/tax-mappings', async (req,res)=>{
@@ -3302,5 +3319,5 @@ app.delete('/api/soliq-monitor/tax-mappings/:id', async(req,res)=>{
 
 
 app.listen(PORT, () => {
-  console.log(`Ijro nazorati Stage 8.4.3 Render Standalone running on port ${PORT}`);
+  console.log(`Ijro nazorati ${APP_STAGE} running on port ${PORT}`);
 });
