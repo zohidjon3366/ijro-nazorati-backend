@@ -7,3 +7,38 @@
 .kpi-app button:focus-visible{outline:3px solid #777ae6;outline-offset:2px}
 @media(max-width:950px){.kpi-app .layout{grid-template-columns:1fr}.kpi-app .kpi-sidebar .menu{display:flex;overflow-x:auto;gap:6px;scrollbar-width:thin}.kpi-app .kpi-sidebar .menu button{flex:0 0 auto;gap:6px;white-space:nowrap}.kpi-app .kpi-sidebar .panel-head{display:none}}
 @media(max-width:680px){.kpi-app .topbar{min-height:0}.kpi-app .topbar,.kpi-app .topbar-right{flex-wrap:wrap}.kpi-app .brand-logo{width:118px!important}.kpi-app .brand p{display:none}.kpi-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.kpi-metric{padding:8px}.kpi-app .kpi-main .panel-body{padding:10px}.kpi-week-days{gap:3px}.kpi-week,.kpi-week-day{padding:5px}.kpi-week-day small{font-size:.69rem}.kpi-queue .ijro-worklist-row{grid-template-columns:auto minmax(0,1fr) auto}.kpi-queue .ijro-worklist-row>.row-actions{grid-column:2/-1;flex-wrap:wrap}}
+
+/* Wordmark stays intact as a source asset. The square display shows only the
+   official symbol (source pixels 0–81; the first word begins at pixel 100). */
+.kpi-app .brand-logo[src*="all-finance-kpi"],
+.login-brand img[src*="all-finance-kpi"] {
+  width:66px!important;height:66px!important;aspect-ratio:1!important;
+  object-fit:cover!important;object-position:left center!important;
+  display:block!important;flex:0 0 auto!important;padding:0!important;
+  border:0!important;border-radius:0!important;background:transparent!important;
+}
+.kpi-app{font-family:"Manrope",Inter,system-ui,sans-serif;font-size:14px;line-height:1.52}
+.kpi-app .brand h1,.kpi-app .kpi-main>.panel-head h3,.kpi-app .kpi-queue h4{
+  font-family:"Plus Jakarta Sans","Manrope",Inter,system-ui,sans-serif;
+  font-weight:750;line-height:1.16;letter-spacing:-.04em;
+}
+.kpi-app .brand h1{font-size:clamp(1.45rem,2.55vw,2.05rem);margin:.15rem 0 .2rem}
+.kpi-app .brand-small,.kpi-app .kpi-eyebrow{font-weight:800;letter-spacing:.09em}
+.kpi-app .brand p,.kpi-app .kpi-head p{font-size:.91rem;line-height:1.5}
+.kpi-app th{font-size:.77rem;font-weight:800;letter-spacing:.035em}
+.kpi-app td,.kpi-app .ijro-worklist-row{font-size:.9rem;line-height:1.45}
+.kpi-app .ijro-worklist-row strong,.kpi-app .company-link{font-weight:750}
+.kpi-app .soft-caption,.kpi-app .kpi-metric small{font-size:.81rem;line-height:1.42}
+.kpi-app .kpi-metric strong,.kpi-app .kpi-week-day b,.kpi-app .pagination-info{
+  font-variant-numeric:tabular-nums;letter-spacing:-.025em;
+}
+.kpi-app .kpi-metric strong{font-size:clamp(1.45rem,2.7vw,2.05rem);font-weight:800}
+.kpi-app .menu button,.kpi-app .btn{font-weight:700}
+@media(max-width:680px){
+  .kpi-app .brand-logo[src*="all-finance-kpi"],
+  .login-brand img[src*="all-finance-kpi"]{width:54px!important;height:54px!important}
+  .kpi-app .brand,.kpi-app .brand>div{min-width:0}
+  .kpi-app .brand h1{font-size:1.45rem}
+  .kpi-app .kpi-main>.panel-head h3{font-size:1.4rem}
+  .kpi-app .soft-caption{font-size:.79rem}
+}
